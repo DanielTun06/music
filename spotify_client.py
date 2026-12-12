@@ -257,6 +257,19 @@ def get_playback_state(token):
 # -------------------------------------------------
 # BACKGROUND POSITION TRACKER
 # -------------------------------------------------
+def _track_info(item):
+    """Pull the bits the popup needs out of a /me/player 'item' (None for ads/episodes)."""
+    if not item or item.get("type") != "track" or not item.get("id"):
+        return None
+    images = (item.get("album") or {}).get("images") or []
+    return {
+        "id": item["id"],
+        "title": item.get("name") or "",
+        "artist": ", ".join(a.get("name", "") for a in item.get("artists") or []),
+        "art_url": images[0]["url"] if images else None,
+    }
+
+
 class PlaybackTracker:
     """Polls real Spotify playback position in the background and lets the
     UI thread read a smoothly-interpolated 'current position' every frame."""
@@ -267,6 +280,7 @@ class PlaybackTracker:
         self._progress_ms = 0
         self._duration_ms = 0
         self._is_playing = False
+        self._track = None  # dict(id, title, artist, art_url) of what's playing, or None
         self._last_poll_monotonic = time.monotonic()
         self._stop_flag = False
         self._thread = None
@@ -291,6 +305,11 @@ class PlaybackTracker:
                         item = state.get("item") or {}
                         self._duration_ms = item.get("duration_ms") or self._duration_ms
                         self._last_poll_monotonic = time.monotonic()
+                        self._track = _track_info(item)
+                else:
+                    with self._lock:
+                        self._is_playing = False
+                        self._track = None
             except Exception:
                 pass
 
@@ -306,6 +325,11 @@ class PlaybackTracker:
             progress_ms += (time.monotonic() - last_poll) * 1000
 
         return progress_ms / 1000, is_playing
+
+    def get_track(self):
+        """What Spotify is playing right now (dict with id/title/artist/art_url), or None."""
+        with self._lock:
+            return self._track
 
     def get_duration_seconds(self):
         with self._lock:

@@ -11,6 +11,7 @@ import re
 import sys
 import threading
 import time
+import unicodedata
 
 import numpy as np
 import pygame
@@ -19,6 +20,7 @@ import syncedlyrics
 import yt_dlp
 
 import spotify_client
+import zawgyi
 
 IS_WINDOWS = sys.platform == "win32"
 
@@ -52,20 +54,23 @@ CARD_FADE_ZONE_FRAC = 0.16
 # Typewriter reveal speed for the card text (milliseconds per character)
 TYPE_MS_PER_CHAR = 45
 
-# Card look — a single smooth bright red with a warm glow border
-CARD_COLOR = (225, 41, 46)           # main card fill — flat, bright red
-CARD_AGED_COLOR = (79, 58, 60)       # muted burgundy-gray the card fades toward as it ages
-CARD_BORDER_COLOR = (255, 243, 248)  # thin warm pink-white border
-CARD_GLOW_COLOR = (255, 77, 87)      # soft glow close around the border
-CARD_OUTER_GLOW = (205, 36, 44)      # dimmer red glow further out, for atmosphere
-CARD_TEXT_COLOR = (255, 166, 128)    # glowing red-orange lyric text — bright enough to stay crisp against the dark fill
-CARD_TEXT_GLOW = (255, 90, 58)       # glow behind the lyric text — brighter/warmer so it doesn't read as gloomy
-CARD_CORNER_RADIUS = 20
-CARD_MAX_TEXT_WIDTH = 260
-CARD_MIN_WIDTH = 320
-CARD_MIN_HEIGHT = 260
+# Card look — "frosted glass": a smoked, translucent panel tinted by the album
+# art's accent color, with a hairline edge and a soft shadow underneath
+CARD_GLASS_BASE = (16, 16, 24)       # dark smoked-glass base the accent is mixed into
+CARD_GLASS_ALPHA = 200               # panel opacity (0-255): see-through but readable
+CARD_TINT_FRESH = 0.45               # how much accent color a new card carries
+CARD_TINT_AGED = 0.06                # ...and what it settles to as it ages
+CARD_EDGE_COLOR = (255, 255, 255)
+CARD_EDGE_ALPHA = 70                 # hairline border opacity
+CARD_TEXT_COLOR = (248, 248, 252)
+CARD_TEXT_AGED_COLOR = (190, 190, 200)
+CARD_TEXT_GLOW = (0, 0, 0)           # kept for LyricCard's text_glow arg (cards now use a drop shadow)
+CARD_CORNER_RADIUS = 26
+CARD_MAX_TEXT_WIDTH = 300
+CARD_MIN_WIDTH = 340
+CARD_MIN_HEIGHT = 200
 
-# Fraction of a card's lifetime over which it desaturates from CARD_COLOR to CARD_AGED_COLOR
+# Fraction of a card's lifetime over which its tint fades from fresh to aged
 CARD_AGE_START_FRAC = 0.15
 CARD_AGE_END_FRAC = 0.65
 
@@ -81,13 +86,14 @@ OFFSET_FILE = os.path.join(HERE, ".lyrics_offset.json")
 PANEL = (36, 36, 49)
 BORDER = (141, 38, 58)
 
-WHITE = (253, 253, 253)
-DIM = (141, 141, 154)
+WHITE = (240, 240, 245)
+DIM = (170, 170, 185)
+DEFAULT_ACCENT = (150, 130, 255)  # soft violet, used when there's no album art
 RED = (255, 51, 77)
 DARK_RED = (128, 26, 38)
 
 SNOW_COLOR = (247, 252, 255)
-LEAF_COLORS = [(251, 113, 54), (255, 177, 59), (215, 77, 51), (255, 215, 77)]
+LEAF_COLORS = [(214, 138, 96), (226, 170, 110), (190, 120, 100), (232, 196, 140)]
 NOTE_COLORS = [(255, 0, 30), (255, 40, 60)]
 NOTE_GLYPHS = ["♪", "♫"]
 
@@ -291,6 +297,12 @@ def fetch_youtube_lyrics(title, artist):
 
 
 def get_lyrics(title, artist, track_id):
+    """Find the song's synced lyrics, converting Zawgyi-typed Burmese to real
+    Unicode so it renders properly."""
+    return zawgyi.fix_lyrics(_find_lyrics(title, artist, track_id))
+
+
+def _find_lyrics(title, artist, track_id):
     """Prefer Spotify's own lyrics for this track; fall back to a
     title/artist lyric search when they're unavailable (no Premium account,
     no sp_dc cookie set up, no lyrics for this track, etc.), and finally to
@@ -345,13 +357,50 @@ def _fire_and_forget(fn, *args):
     threading.Thread(target=fn, args=args, daemon=True).start()
 
 
+class TrackLoader:
+    """Fetches lyrics + album art for a track on a background thread, so the
+    popup keeps animating while a new song's lyrics are being looked up."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._result = None  # (track, lyric_lines, art_bytes) once a load finishes
+        self.loading_id = None
+
+    def load(self, track):
+        self.loading_id = track["id"]
+        threading.Thread(target=self._work, args=(track,), daemon=True).start()
+
+    def _work(self, track):
+        try:
+            lyric_lines = get_lyrics(track["title"], track["artist"], track["id"])
+        except Exception:
+            lyric_lines = None
+        art_bytes = None
+        if track.get("art_url"):
+            try:
+                resp = requests.get(track["art_url"], timeout=10)
+                resp.raise_for_status()
+                art_bytes = resp.content
+            except Exception:
+                pass
+        with self._lock:
+            # ignore results for a song that was already skipped past
+            if track["id"] == self.loading_id:
+                self._result = (track, lyric_lines or [], art_bytes)
+
+    def take_result(self):
+        with self._lock:
+            result, self._result = self._result, None
+            return result
+
+
 # -------------------------------------------------
 # VISUAL HELPERS
 # -------------------------------------------------
 def extract_accent_color(art_surface):
     """Average the art's color, then re-saturate it to a fixed, legible vividness."""
     if art_surface is None:
-        return RED
+        return DEFAULT_ACCENT
 
     tiny = pygame.transform.smoothscale(art_surface, (8, 8))
     r_total = g_total = b_total = 0
@@ -368,8 +417,90 @@ def extract_accent_color(art_surface):
     avg_r, avg_g, avg_b = r_total / count / 255, g_total / count / 255, b_total / count / 255
     hue, _, _ = colorsys.rgb_to_hsv(avg_r, avg_g, avg_b)
 
-    r, g, b = colorsys.hsv_to_rgb(hue, 0.65, 0.80)
+    r, g, b = colorsys.hsv_to_rgb(hue, 0.55, 0.95)
     return (int(r * 255), int(g * 255), int(b * 255))
+
+
+def _hsv_to_rgb255(h, sat, val):
+    r, g, b = colorsys.hsv_to_rgb(h % 1.0, max(0.0, min(1.0, sat)), max(0.0, min(1.0, val)))
+    return (int(r * 255), int(g * 255), int(b * 255))
+
+
+DEFAULT_PALETTE = {
+    "main": DEFAULT_ACCENT,
+    "second": (110, 190, 255),
+    "dark": (16, 16, 24),
+}
+
+
+def extract_palette(art_surface):
+    """Find the cover's real colour theme: its most prominent vivid colour
+    ("main"), a clearly different colour that also stands out ("second"), and
+    a deep shade of the cover's overall tone for the glass ("dark")."""
+    if art_surface is None:
+        return dict(DEFAULT_PALETTE)
+
+    small = pygame.transform.smoothscale(art_surface, (48, 48))
+    rgb = pygame.surfarray.array3d(small).reshape(-1, 3).astype(np.float32) / 255.0
+
+    mx = rgb.max(axis=1)
+    mn = rgb.min(axis=1)
+    val = mx
+    sat = np.where(mx > 0, (mx - mn) / np.maximum(mx, 1e-6), 0.0)
+    hues = np.array([colorsys.rgb_to_hsv(*px)[0] for px in rgb])
+
+    # Overall tone of the cover → a very dark version of it for the glass panel
+    avg_h, avg_s, _ = colorsys.rgb_to_hsv(*rgb.mean(axis=0))
+    dark = _hsv_to_rgb255(avg_h, min(avg_s * 1.2, 0.6), 0.12)
+
+    # Only pixels with some colour and some light count toward the theme
+    colourful = (sat > 0.22) & (val > 0.18)
+    if colourful.sum() < len(rgb) * 0.03:
+        # Black-and-white / grey cover: keep it monochrome instead of inventing a colour
+        light = float(np.percentile(val, 90))
+        main = _hsv_to_rgb255(avg_h, 0.06, max(0.75, light))
+        return {"main": main, "second": _hsv_to_rgb255(avg_h, 0.04, 0.55), "dark": (14, 14, 16)}
+
+    # Bucket by hue, weighting each pixel by how vivid it is so a small bright
+    # splash can beat a big dull background, but sheer coverage still matters
+    bins = 24
+    weight = (sat * val) ** 1.5
+    idx = (hues * bins).astype(int) % bins
+    scores = np.zeros(bins)
+    np.add.at(scores, idx, np.where(colourful, weight, 0.0))
+
+    def bin_colour(b):
+        mask = colourful & (idx == b)
+        w = weight[mask]
+        # circular mean of hue inside the bin
+        ang = hues[mask] * 2 * math.pi
+        h = (math.atan2((np.sin(ang) * w).sum(), (np.cos(ang) * w).sum()) / (2 * math.pi)) % 1.0
+        sv = (sat[mask] * w).sum() / w.sum()
+        vv = (val[mask] * w).sum() / w.sum()
+        # make it pop on a dark glass panel while keeping the cover's character
+        return h, _hsv_to_rgb255(h, max(0.45, min(0.85, sv * 1.1)), max(0.85, vv))
+
+    order = np.argsort(scores)[::-1]
+    main_h, main = bin_colour(order[0])
+
+    second = None
+    for b in order[1:]:
+        if scores[b] < scores[order[0]] * 0.08:
+            break
+        h, col = bin_colour(b)
+        gap = min(abs(h - main_h), 1 - abs(h - main_h))
+        if gap > 0.08:  # at least ~30 degrees of hue away
+            second = col
+            break
+    if second is None:
+        # one-colour cover: use a lighter, shifted shade of the main colour
+        second = _hsv_to_rgb255(main_h + 0.06, 0.35, 1.0)
+
+    return {"main": main, "second": second, "dark": dark}
+
+
+def lerp_palette(pal_a, pal_b, t):
+    return {k: lerp_color(pal_a[k], pal_b[k], t) for k in pal_a}
 
 
 def lerp_color(color_a, color_b, t):
@@ -394,36 +525,66 @@ def blit_glow_text(surface, font, text, pos, text_color, glow_color, glow_alpha=
     return main_rect
 
 
-def build_card_glow_surface(card_w, card_h, inner_color, outer_color, alpha_scale=1.0):
-    """Build a compact drop-shadow + glow-ring halo sized to an unrotated card_w x
-    card_h box, as its own Surface — so the caller can rotate it together with the
-    card to keep the glow aligned with its tilt. The rings gradate from
-    `inner_color` closest to the card out to the dimmer `outer_color`, so the glow
-    reads as soft and atmospheric rather than a flat neon outline."""
-    rings = (
-        (14, 20, outer_color),
-        (9, 40, lerp_color(outer_color, inner_color, 0.5)),
-        (4, 65, inner_color),
-    )
-    pad = rings[0][0] + 10
+SHADOW_TEXT_OFFSETS = [(0, 2), (1, 2), (-1, 2), (0, 3)]
 
+
+def blit_shadow_text(surface, font, text, pos, text_color, shadow_alpha=70):
+    """Draw text with a soft dark drop shadow underneath (a few faint offset copies)
+    so it stays legible on the translucent glass, anchored at `pos` (midleft)."""
+    shadow_surf = font.render(text, True, (0, 0, 0))
+    shadow_surf.set_alpha(shadow_alpha)
+    for dx, dy in SHADOW_TEXT_OFFSETS:
+        surface.blit(shadow_surf, shadow_surf.get_rect(midleft=(pos[0] + dx, pos[1] + dy)))
+
+    main_surf = font.render(text, True, text_color)
+    main_rect = main_surf.get_rect(midleft=pos)
+    surface.blit(main_surf, main_rect)
+    return main_rect
+
+
+def soft_blur(surface, factor=10):
+    """Cheap smooth blur: shrink then re-enlarge with smoothscale. Works on
+    per-pixel-alpha surfaces, so shadows fade out with no visible steps."""
+    w, h = surface.get_size()
+    small = pygame.transform.smoothscale(surface, (max(1, w // factor), max(1, h // factor)))
+    small = pygame.transform.smoothscale(small, (max(1, w // (factor // 2)), max(1, h // (factor // 2))))
+    return pygame.transform.smoothscale(small, (w, h))
+
+
+_glow_cache = {}
+
+
+def build_card_glow_surface(card_w, card_h, color, alpha_scale=1.0):
+    """Build a soft, blurred drop shadow + faint accent bloom sized to an unrotated
+    card_w x card_h box, as its own Surface — so the caller can rotate it together
+    with the card to keep the glow aligned with its tilt."""
+    pad = 48
     surf_w, surf_h = card_w + pad * 2, card_h + pad * 2
-    glow_surf = pygame.Surface((surf_w, surf_h), pygame.SRCALPHA)
-    center = (surf_w // 2, surf_h // 2)
 
-    shadow = pygame.Surface((card_w, card_h), pygame.SRCALPHA)
-    pygame.draw.rect(shadow, (0, 0, 0, int(110 * alpha_scale)), (0, 0, card_w, card_h), border_radius=CARD_CORNER_RADIUS)
-    glow_surf.blit(shadow, shadow.get_rect(center=(center[0] + 4, center[1] + 6)))
-
-    for expand, alpha, ring_color in rings:
-        ring_w, ring_h = card_w + expand * 2, card_h + expand * 2
-        ring_surf = pygame.Surface((ring_w, ring_h), pygame.SRCALPHA)
+    # The blurred shape only depends on size + color, so cache it (blurring every
+    # frame would be wasteful); the fade is applied per-frame via set_alpha below
+    color = tuple(c // 12 * 12 for c in color)  # quantize so aging hits the cache
+    key = (card_w, card_h, color)
+    base = _glow_cache.get(key)
+    if base is None:
+        base = pygame.Surface((surf_w, surf_h), pygame.SRCALPHA)
+        # accent bloom, slightly larger than the card
         pygame.draw.rect(
-            ring_surf, (*ring_color, int(alpha * alpha_scale)), (0, 0, ring_w, ring_h),
-            border_radius=CARD_CORNER_RADIUS + expand // 2,
+            base, (*color, 70), (pad - 10, pad - 10, card_w + 20, card_h + 20),
+            border_radius=CARD_CORNER_RADIUS + 10,
         )
-        glow_surf.blit(ring_surf, ring_surf.get_rect(center=center))
+        # dark shadow, offset downward so the glass reads as floating
+        pygame.draw.rect(
+            base, (0, 0, 0, 95), (pad, pad + 12, card_w, card_h),
+            border_radius=CARD_CORNER_RADIUS,
+        )
+        base = soft_blur(base, factor=12)
+        if len(_glow_cache) > 64:
+            _glow_cache.clear()
+        _glow_cache[key] = base
 
+    glow_surf = base.copy()
+    glow_surf.set_alpha(int(255 * alpha_scale))
     return glow_surf
 
 
@@ -437,7 +598,7 @@ def smoothstep(t):
 # -------------------------------------------------
 # MULTI-SCRIPT TEXT RENDERING
 # -------------------------------------------------
-# Consolas (the card font) only has glyphs for Latin/Greek/Cyrillic, so lyrics
+# Segoe UI (the card font) only has glyphs for Latin/Greek/Cyrillic, so lyrics
 # in CJK, Hangul, Arabic, Thai, Devanagari, etc. would otherwise render as
 # empty tofu boxes. Map Unicode blocks to Windows fonts that actually have
 # those glyphs, and fall back to those on a per-character basis.
@@ -452,7 +613,7 @@ SCRIPT_FONT_NAMES = {
     "indic": ["Nirmala UI"],
     "myanmar": ["Myanmar Text", "Padauk", "Noto Sans Myanmar"],  # Unicode-encoded Myanmar; Zawgyi text needs separate conversion
     "armenian_georgian": ["Segoe UI"],
-    "default": ["Consolas"],
+    "default": ["Segoe UI Semibold", "Segoe UI", "Arial"],
 }
 
 
@@ -481,6 +642,42 @@ def _char_script_key(ch):
     return "default"
 
 
+# Scripts whose letters change shape/position depending on their neighbours
+# (Myanmar medials, ေ before the consonant, stacked consonants; Thai/Hindi
+# vowel marks). SDL_ttf only does that "shaping" when told the script.
+SCRIPT_SHAPING = {"myanmar": "Mymr", "thai": "Thai", "devanagari": "Deva"}
+
+MYANMAR_VIRAMA = "\u1039"  # stacks the next consonant under this one (ကမ္ဘာ)
+MYANMAR_ASAT = "\u103a"    # kills a consonant's vowel; that consonant ends the previous syllable
+
+
+def _is_mark(ch):
+    """Combining marks and invisible joiners never stand on their own."""
+    return unicodedata.category(ch) in ("Mn", "Mc", "Me", "Cf")
+
+
+def text_units(text):
+    """Split text into the smallest pieces that can be shown or line-broken
+    without tearing a letter from its vowel signs: one character + its marks
+    for most scripts, and a whole syllable for Myanmar (so မြန် is one unit,
+    not မ / ြ / န / ်)."""
+    clusters = []
+    for ch in text:
+        if clusters and (_is_mark(ch) or clusters[-1].endswith(MYANMAR_VIRAMA)):
+            clusters[-1] += ch
+        else:
+            clusters.append(ch)
+
+    units = []
+    for cluster in clusters:
+        # a killed consonant (with asat) belongs to the syllable before it
+        if units and MYANMAR_ASAT in cluster and _char_script_key(units[-1][0]) == "myanmar":
+            units[-1] += cluster
+        else:
+            units.append(cluster)
+    return units
+
+
 class MultiScriptFont:
     """Drop-in replacement for a pygame Font that picks a fallback font per
     character based on Unicode script, so a single lyric line can mix Latin,
@@ -504,7 +701,14 @@ class MultiScriptFont:
         if match_path:
             font = pygame.font.Font(match_path, self.size_px)
         else:
-            font = pygame.font.SysFont("consolas", self.size_px, bold=self.bold)
+            font = pygame.font.SysFont("segoeui,arial", self.size_px, bold=self.bold)
+
+        shaping = SCRIPT_SHAPING.get(script_key)
+        if shaping:
+            try:
+                font.set_script(shaping)
+            except Exception:
+                pass  # older pygame without shaping support: still renders, just less accurately
 
         self._fonts[script_key] = font
         return font
@@ -519,7 +723,9 @@ class MultiScriptFont:
         current_font, current_text = None, ""
 
         for ch in text:
-            font = self._font_for_char(ch)
+            # marks/joiners stay with the letter before them, so a Myanmar sign
+            # or zero-width joiner never gets split off into a different font
+            font = current_font if (current_font is not None and _is_mark(ch)) else self._font_for_char(ch)
             if font is current_font:
                 current_text += ch
             else:
@@ -568,7 +774,7 @@ def _wrap_word_by_char(font, word, max_width, lines):
     needed for scripts like CJK/Thai that don't use spaces, where a whole
     line can otherwise arrive as one unbreakable chunk wider than the card."""
     current = ""
-    for ch in word:
+    for ch in text_units(word):
         trial = current + ch
         if font.size(trial)[0] <= max_width or not current:
             current = trial
@@ -585,13 +791,14 @@ def wrap_text(font, text, max_width):
 
     for word in words:
         trial = f"{current} {word}".strip()
-        if font.size(trial)[0] <= max_width or not current:
+        if font.size(trial)[0] <= max_width:
             current = trial
         elif font.size(word)[0] > max_width:
-            # The word alone is wider than the card (long unbroken CJK/Thai/etc.
-            # run) — fall back to breaking it by character instead of letting
-            # it overflow.
-            lines.append(current)
+            # The word alone is wider than the card (long unbroken CJK/Thai/
+            # Myanmar run) — break it by syllable/character instead of letting
+            # it overflow, even when it's the very first word of the line.
+            if current:
+                lines.append(current)
             current = _wrap_word_by_char(font, word, max_width, lines)
         else:
             lines.append(current)
@@ -608,8 +815,10 @@ class LyricCard:
     animation (slide + fade + typewriter) is driven purely by how much time has
     passed since `timestamp`, so any number of these can be alive at once."""
 
-    def __init__(self, text, timestamp, duration):
+    def __init__(self, text, timestamp, duration, text_color=CARD_TEXT_COLOR, text_glow=CARD_TEXT_GLOW):
         self.text = text
+        self.text_color = text_color
+        self.text_glow = text_glow
         self.timestamp = timestamp
         self.duration = duration
         # Scatter each card a little so simultaneous cards don't stack in one column
@@ -647,10 +856,14 @@ class LyricCard:
         self.retiring_start_progress = min(1.0, elapsed_so_far / self.duration)
 
 
-def draw_lyric_card(canvas, card, synced_elapsed, active_font):
+def draw_lyric_card(canvas, card, synced_elapsed, active_font, palette):
     """Render one LyricCard at whatever point in its slide/fade/typewriter
     animation it's currently at. Returns its on-screen Rect (for click-to-seek
     hit-testing), or None if it's fully faded out."""
+    accent = palette["main"]
+    second = palette["second"]
+    glass_base = palette["dark"]
+
     if card.retiring_since is not None:
         # Continue smoothly from wherever it already was, finishing quickly
         t = min(1.0, (synced_elapsed - card.retiring_since) / RETIRE_FADE_SEC)
@@ -663,12 +876,13 @@ def draw_lyric_card(canvas, card, synced_elapsed, active_font):
     quoted_text = f"“{card.text}”"
     lines = wrap_text(active_font, quoted_text, CARD_MAX_TEXT_WIDTH)
     line_surfs = [active_font.render(line, True, WHITE) for line in lines]  # sizing only
-    total_chars = sum(len(line) for line in lines)
+    line_units = [text_units(line) for line in lines]
+    total_chars = sum(len(units) for units in line_units)
 
-    pad_x = 32
-    line_gap = 6
-    handle_zone = 34
-    bottom_zone = 26
+    pad_x = 36
+    line_gap = 4
+    handle_zone = 30
+    bottom_zone = 34
 
     text_block_h = sum(s.get_height() for s in line_surfs) + line_gap * (len(line_surfs) - 1)
     card_w = max(max(s.get_width() for s in line_surfs) + pad_x * 2, CARD_MIN_WIDTH)
@@ -693,11 +907,13 @@ def draw_lyric_card(canvas, card, synced_elapsed, active_font):
     if card_alpha <= 0:
         return None
 
-    # Desaturate from wine red toward muted burgundy-gray as the card ages
-    age_t = (card_progress - CARD_AGE_START_FRAC) / (CARD_AGE_END_FRAC - CARD_AGE_START_FRAC)
-    card_color = lerp_color(CARD_COLOR, CARD_AGED_COLOR, age_t)
-    glow_inner = lerp_color(CARD_GLOW_COLOR, CARD_AGED_COLOR, age_t)
-    glow_outer = lerp_color(CARD_OUTER_GLOW, CARD_AGED_COLOR, age_t)
+    # Glass tint fades from accent-colored toward neutral smoke as the card ages
+    age_t = max(0.0, min(1.0, (card_progress - CARD_AGE_START_FRAC) / (CARD_AGE_END_FRAC - CARD_AGE_START_FRAC)))
+    tint = CARD_TINT_FRESH + (CARD_TINT_AGED - CARD_TINT_FRESH) * age_t
+    card_color = lerp_color(glass_base, accent, tint)
+    # card.text_color is white for lyrics, accent-colored for instrumental ♪ cards
+    text_color = lerp_color(card.text_color, CARD_TEXT_AGED_COLOR, age_t)
+    glow_color = lerp_color(accent, glass_base, age_t)
 
     # Text types in right alongside the popup's own entrance, not delayed behind it
     reveal_count = int((card_elapsed * 1000) / TYPE_MS_PER_CHAR)
@@ -705,27 +921,35 @@ def draw_lyric_card(canvas, card, synced_elapsed, active_font):
 
     revealed_lines = []
     remaining = reveal_count
-    for line in lines:
+    for line, units in zip(lines, line_units):
         if remaining <= 0:
             revealed_lines.append("")
-        elif remaining >= len(line):
+        elif remaining >= len(units):
             revealed_lines.append(line)
-            remaining -= len(line)
+            remaining -= len(units)
         else:
-            revealed_lines.append(line[:remaining])
+            # reveal whole syllables/letters so vowel signs never dangle
+            revealed_lines.append("".join(units[:remaining]))
             remaining = 0
 
     card_surf = pygame.Surface((card_w, card_h), pygame.SRCALPHA)
-    pygame.draw.rect(card_surf, (*card_color, 255), (0, 0, card_w, card_h), border_radius=CARD_CORNER_RADIUS)
+    # One flat, smooth glass fill (no banding) + hairline edge
+    pygame.draw.rect(card_surf, (*card_color, CARD_GLASS_ALPHA), (0, 0, card_w, card_h), border_radius=CARD_CORNER_RADIUS)
+    pygame.draw.rect(
+        card_surf, (*lerp_color(CARD_EDGE_COLOR, second, 0.55), CARD_EDGE_ALPHA + 30),
+        (0, 0, card_w, card_h), 1, border_radius=CARD_CORNER_RADIUS
+    )
 
-    pygame.draw.rect(card_surf, (*CARD_BORDER_COLOR, 255), (0, 0, card_w, card_h), 3, border_radius=CARD_CORNER_RADIUS)
-
-    # Top drag-handle marks
-    pygame.draw.rect(card_surf, CARD_BORDER_COLOR, (card_w // 2 - 20, 14, 14, 4), border_radius=2)
-    pygame.draw.rect(card_surf, CARD_BORDER_COLOR, (card_w // 2 + 6, 14, 14, 4), border_radius=2)
-
-    # Bottom-left accent square
-    pygame.draw.rect(card_surf, CARD_BORDER_COLOR, (16, card_h - 26, 12, 12), border_radius=2)
+    # Slim progress track along the bottom: fills in the accent color over the
+    # card's life, so it doubles as a "how long this line lasts" indicator
+    track_w = card_w - pad_x * 2
+    track_rect = pygame.Rect(pad_x, card_h - 20, track_w, 3)
+    pygame.draw.rect(card_surf, (255, 255, 255, 35), track_rect, border_radius=2)
+    fill_w = int(track_w * card_progress)
+    if fill_w > 2:
+        # progress bar runs from the cover's main colour into its second colour
+        bar_color = lerp_color(accent, second, card_progress)
+        pygame.draw.rect(card_surf, (*bar_color, 220), (track_rect.x, track_rect.y, fill_w, 3), border_radius=2)
 
     y_cursor = top_margin
     cursor_pos = None
@@ -736,9 +960,8 @@ def draw_lyric_card(canvas, card, synced_elapsed, active_font):
         mid_y = y_cursor + full_surf.get_height() // 2
 
         if revealed_line:
-            revealed_rect = blit_glow_text(
-                card_surf, active_font, revealed_line, (start_x, mid_y), CARD_TEXT_COLOR, CARD_TEXT_GLOW,
-                glow_alpha=75,
+            revealed_rect = blit_shadow_text(
+                card_surf, active_font, revealed_line, (start_x, mid_y), text_color
             )
             cursor_pos = (revealed_rect.right + 2, mid_y)
         elif cursor_pos is None:
@@ -752,10 +975,10 @@ def draw_lyric_card(canvas, card, synced_elapsed, active_font):
         cursor_rect = pygame.Rect(0, 0, 2, cursor_h)
         cursor_rect.midleft = cursor_pos
         cursor_surf = pygame.Surface(cursor_rect.size, pygame.SRCALPHA)
-        cursor_surf.fill((*CARD_TEXT_COLOR, blink_alpha))
+        cursor_surf.fill((*second, blink_alpha))
         card_surf.blit(cursor_surf, cursor_rect)
 
-    glow_surf = build_card_glow_surface(card_w, card_h, glow_inner, glow_outer, alpha_scale=card_alpha / 255)
+    glow_surf = build_card_glow_surface(card_w, card_h, glow_color, alpha_scale=card_alpha / 255)
 
     # Subtle ambient float/bob/sway on top of the main slide — each card has its
     # own phase so multiple cards never move identically
@@ -792,7 +1015,7 @@ def draw_lyric_card(canvas, card, synced_elapsed, active_font):
 # FLOATING PARTICLES (notes / snow / leaves)
 # -------------------------------------------------
 class WeatherParticle:
-    def __init__(self, mode, note_font=None):
+    def __init__(self, mode, note_font=None, note_colors=NOTE_COLORS):
         self.mode = mode
         self.x = random.uniform(0, WIDTH)
 
@@ -800,7 +1023,7 @@ class WeatherParticle:
             self.y = random.uniform(HEIGHT + 10, HEIGHT + 40)
             self.speed_y = -random.uniform(25, 55)
             self.glyph = random.choice(NOTE_GLYPHS)
-            self.color = random.choice(NOTE_COLORS)
+            self.color = random.choice(note_colors)
             self.note_font = note_font
         elif mode == "snow":
             self.y = random.uniform(-40, -10)
@@ -818,7 +1041,7 @@ class WeatherParticle:
         self.sway_speed = random.uniform(0.8, 1.8)
         self.angle = random.uniform(0, 360)
         self.spin = random.uniform(-90, 90)
-        self.alpha = random.randint(130, 220)
+        self.alpha = random.randint(90, 180)
 
     def update(self, dt):
         self.y += self.speed_y * dt
@@ -1018,7 +1241,7 @@ class WindowController:
 # -------------------------------------------------
 # POPUP
 # -------------------------------------------------
-def run_popup(title, lyric_lines, tracker, art_surface):
+def run_popup(tracker):
     global WIDTH, HEIGHT
 
     desktop_sizes = pygame.display.get_desktop_sizes()
@@ -1027,7 +1250,7 @@ def run_popup(title, lyric_lines, tracker, art_surface):
 
     os.environ["SDL_VIDEO_WINDOW_POS"] = "0,0"
     screen = pygame.display.set_mode((WIDTH, HEIGHT), pygame.NOFRAME)
-    pygame.display.set_caption(f"Lyrics — {title}")
+    pygame.display.set_caption("Lyrics")
 
     window = WindowController()
     window.apply_topmost()
@@ -1039,14 +1262,23 @@ def run_popup(title, lyric_lines, tracker, art_surface):
 
     clock = pygame.time.Clock()
 
-    active_font = MultiScriptFont(26, bold=True)
-    line_font = pygame.font.SysFont("consolas", 22)
-    hint_font = pygame.font.SysFont("consolas", 15)
-    note_font = pygame.font.SysFont("consolas", 22, bold=True)
+    active_font = MultiScriptFont(28)
+    line_font = pygame.font.SysFont("segoeuisemibold,segoeui,arial", 22)
+    hint_font = pygame.font.SysFont("segoeuisemibold,segoeui,arial", 15)
+    note_font = pygame.font.SysFont("segoeuisymbol,segoeui,arial", 22)
 
-    accent = extract_accent_color(art_surface)
+    # The colours come from each song's cover; `palette` fades toward `target_palette`
+    # over about a second whenever the song changes, instead of snapping
+    palette = dict(DEFAULT_PALETTE)
+    target_palette = dict(DEFAULT_PALETTE)
+    accent = palette["main"]
+    note_colors = [palette["main"], palette["second"]]
 
-    timestamps = [t for t, _ in lyric_lines]
+    # Follows whatever Spotify is playing: these get swapped every time the song changes
+    loader = TrackLoader()
+    current_track = None   # track whose lyrics are on screen
+    lyric_lines = []
+    timestamps = []
     offset_sec = load_offset()
 
     mouse_down_pos = None
@@ -1138,8 +1370,41 @@ def run_popup(title, lyric_lines, tracker, art_surface):
                 mouse_down_pos = None
                 drag_started = False
 
+        # Song changed in Spotify? Start fetching the new one's lyrics in the background.
+        playing_track = tracker.get_track()
+        if playing_track and playing_track["id"] != loader.loading_id:
+            loader.load(playing_track)
+            active_cards.clear()
+
+        loaded = loader.take_result()
+        if loaded is not None:
+            current_track, lyric_lines, art_bytes = loaded
+            timestamps = [t for t, _ in lyric_lines]
+            art_surface = None
+            if art_bytes:
+                try:
+                    art_surface = pygame.image.load(io.BytesIO(art_bytes)).convert()
+                except Exception:
+                    art_surface = None
+            target_palette = extract_palette(art_surface)
+            active_cards.clear()
+            next_spawn_index = 0
+            pygame.display.set_caption(f"Lyrics — {current_track['title']}")
+
+        is_loading = loader.loading_id is not None and (
+            current_track is None or current_track["id"] != loader.loading_id
+        )
+
+        # Ease the on-screen colours toward the current song's cover colours
+        palette = lerp_palette(palette, target_palette, min(1.0, dt * 3.0))
+        accent = palette["main"]
+        note_colors = [palette["main"], palette["second"]]
+
         elapsed_sec, is_playing = tracker.get_position_seconds()
         synced_elapsed = elapsed_sec - offset_sec
+        if is_loading:
+            # don't animate the old song's lines against the new song's clock
+            lyric_lines, timestamps = [], []
 
         # Spawn a fresh card the instant each line's timestamp arrives, independent
         # of whether earlier cards are still animating — this is what lets pacing
@@ -1150,8 +1415,15 @@ def run_popup(title, lyric_lines, tracker, art_surface):
                 # big forward jump (seek) — don't burst-spawn every skipped line
                 next_spawn_index = spawn_target - 1
             while next_spawn_index < spawn_target:
-                spawn_text = lyric_lines[next_spawn_index][1] or "♪"
+                spawn_text = lyric_lines[next_spawn_index][1]
                 spawn_timestamp = timestamps[next_spawn_index]
+
+                # Blank line (instrumental gap) — show an album-art colored note instead
+                if spawn_text:
+                    text_color, text_glow = CARD_TEXT_COLOR, CARD_TEXT_GLOW
+                else:
+                    spawn_text = "♪"
+                    text_color, text_glow = lerp_color(accent, WHITE, 0.3), accent
 
                 # Never let a card disappear before the next one arrives — stretch
                 # its lifetime to cover the actual gap when lines are far apart,
@@ -1162,7 +1434,9 @@ def run_popup(title, lyric_lines, tracker, art_surface):
                 else:
                     spawn_duration = CARD_ANIMATION_DURATION
 
-                active_cards.append(LyricCard(spawn_text, spawn_timestamp, spawn_duration))
+                active_cards.append(
+                    LyricCard(spawn_text, spawn_timestamp, spawn_duration, text_color, text_glow)
+                )
                 if len(active_cards) > MAX_ACTIVE_CARDS:
                     # Retire the oldest to make room, but let it finish its slide
                     # and fade quickly instead of vanishing instantly
@@ -1194,7 +1468,9 @@ def run_popup(title, lyric_lines, tracker, art_surface):
         if current_weather != "off":
             spawn_chance = 0.25 if current_weather == "snow" else 0.15
             if random.random() < spawn_chance:
-                weather_particles.append(WeatherParticle(current_weather, note_font=note_font))
+                weather_particles.append(
+                    WeatherParticle(current_weather, note_font=note_font, note_colors=note_colors)
+                )
 
         for particle in weather_particles[:]:
             particle.update(dt)
@@ -1211,8 +1487,15 @@ def run_popup(title, lyric_lines, tracker, art_surface):
 
         next_line_rects = []
 
-        if not lyric_lines:
-            draw_text_centered(line_font, "No synced lyrics found for this track.", WHITE, HEIGHT // 2)
+        if loader.loading_id is None:
+            draw_text_centered(line_font, "Waiting for Spotify — play a song", WHITE, HEIGHT // 2)
+        elif is_loading:
+            title = (playing_track or {}).get("title", "")
+            draw_text_centered(line_font, f"Loading lyrics…  {title}", DIM, HEIGHT // 2)
+        elif not lyric_lines:
+            draw_text_centered(
+                line_font, f"No synced lyrics found for {current_track['title']}.", WHITE, HEIGHT // 2
+            )
         elif waiting_for_start:
             pulse = (math.sin(pygame.time.get_ticks() / 400) + 1) / 2
             note_surf = active_font.render("♪", True, accent)
@@ -1221,12 +1504,12 @@ def run_popup(title, lyric_lines, tracker, art_surface):
             canvas.blit(note_surf, rect)
         else:
             for card in active_cards:
-                card_rect = draw_lyric_card(canvas, card, synced_elapsed, active_font)
+                card_rect = draw_lyric_card(canvas, card, synced_elapsed, active_font, palette)
                 if card_rect is not None:
                     next_line_rects.append((card_rect, card.timestamp))
 
             if active_cards and not is_playing:
-                draw_text_centered(hint_font, "PAUSED — press SPACE to resume", DIM, HEIGHT - 20)
+                draw_text_centered(hint_font, "Paused  ·  press Space to resume", DIM, HEIGHT - 20)
 
         line_rects = next_line_rects
 
@@ -1252,51 +1535,31 @@ def run_popup(title, lyric_lines, tracker, art_surface):
 # MAIN
 # -------------------------------------------------
 def main():
-    url = input("Paste a Spotify track link: ").strip()
-
-    print("Looking up track info...")
-    try:
-        title, artist, track_id, art_url = resolve_spotify_track(url)
-    except Exception as exc:
-        print(f"Failed to resolve track: {exc}")
-        sys.exit(1)
-
-    print(f"Found: {title} — {artist}")
-
-    print("Connecting to Spotify (this may open a browser to log in)...")
+    print("Connecting to Spotify (this may open a browser to log in the first time)...")
     try:
         token = spotify_client.get_access_token()
     except Exception as exc:
         print(f"Spotify login failed: {exc}")
         sys.exit(1)
 
-    device_id = pick_device(token)
-    if device_id is None:
-        print("No active Spotify device found. Open Spotify on your phone or computer and try again.")
-        sys.exit(1)
+    # Optional: `python lyrics_popup.py <spotify track link>` starts that song first.
+    # With no link it just follows whatever you're already playing.
+    if len(sys.argv) > 1:
+        try:
+            _, _, track_id, _ = resolve_spotify_track(sys.argv[1])
+            device_id = pick_device(token)
+            if device_id:
+                spotify_client.start_playback(token, device_id, f"spotify:track:{track_id}")
+        except Exception as exc:
+            print(f"Couldn't start that link ({exc}); following current playback instead.")
 
-    print("Starting playback...")
-    try:
-        spotify_client.start_playback(token, device_id, f"spotify:track:{track_id}")
-    except Exception as exc:
-        print(f"Failed to start playback: {exc}")
-        sys.exit(1)
-
-    lyric_lines = get_lyrics(title, artist, track_id)
-
-    if lyric_lines:
-        print(f"Found {len(lyric_lines)} synced lines.")
-    else:
-        print("No synced lyrics found — popup will say so.")
+    print("Following your Spotify playback — lyrics change with the song. Esc to close.")
 
     tracker = spotify_client.PlaybackTracker()
     tracker.start()
 
-    # pygame must be initialized before we can decode the album art image
     pygame.init()
-    art_surface = download_album_art(art_url)
-
-    run_popup(title, lyric_lines or [], tracker, art_surface)
+    run_popup(tracker)
 
     tracker.stop()
 

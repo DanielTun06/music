@@ -91,6 +91,33 @@ WAVE_TREBLE_AMP = 16.0   # extra px of amplitude per unit of treble level, for t
 WAVE_PULSE_AMP = 60.0    # extra px added to the whole ring per unit of the beat pulse
 WAVE_RENDER_POINTS = 220
 
+# Radial spectrum ring: log-spaced bands, mirrored left/right around the blob
+SPECTRUM_BANDS = 32
+SPECTRUM_RANGE = (45, 12000)   # Hz
+SPECTRUM_PEAK_DECAY = 0.995    # per-band auto-gain falloff per audio chunk
+SPECTRUM_ATTACK_RATE = 30.0
+SPECTRUM_RELEASE_RATE = 7.0
+
+# Sparks thrown off the blob on each beat — more of them when treble is bright
+MAX_SPARKS = 320
+SPARK_DRAG = 1.8               # per second
+SPARK_LIFE = (0.45, 1.1)       # seconds
+
+# 3D scene: a perspective camera looking slightly down at an audio-reactive
+# point-cloud sphere, circled by a tilted "Saturn ring" of spectrum bars
+CAMERA_FOCAL_FRAC = 1.15       # focal length as a fraction of the smaller screen dimension
+CAMERA_TILT_DEG = 30           # how far the camera looks down onto the ring plane
+SPHERE_POINTS = 520
+SPHERE_SPIKE = 0.55            # how far a loud band pushes its sphere points outward
+RING_RADIUS_MULT = 3.0         # spectrum ring radius, in blob radii
+SPHERE_SIZE_MULT = 1.6         # sphere radius, in blob radii
+FLOOR_DROP_MULT = 1.25         # how far below the sphere's centre the floor/ring sits, in blob radii
+FLOOR_REACH_FRAC = 0.62        # how far beat shockwaves spread across the floor (of the larger dimension)
+
+# Bloom: the frame is blurred at 1/BLOOM_DOWNSCALE size and added back underneath
+BLOOM_DOWNSCALE = 8
+BLOOM_PASSES = 2
+
 WHITE = (253, 253, 253)
 DIM = (141, 141, 154)
 
@@ -144,6 +171,10 @@ class AudioBeatAnalyzer:
         # they're coming — together these approximate the song's "energy"
         self.beat_intensity = 0.0
         self.beat_rate = 0.0
+
+        self._spectrum_edges = np.geomspace(SPECTRUM_RANGE[0], SPECTRUM_RANGE[1], SPECTRUM_BANDS + 1)
+        self._spectrum_peaks = np.full(SPECTRUM_BANDS, 1e-6)
+        self.spectrum = np.zeros(SPECTRUM_BANDS)
 
     def start(self):
         self._pa = pyaudio.PyAudio()
@@ -214,6 +245,14 @@ class AudioBeatAnalyzer:
         treble_energy = self._band_energy(spectrum, freqs, TREBLE_BAND)
         overall_rms = float(np.sqrt(np.mean(np.square(samples))))
 
+        # Log-spaced bands; each takes the loudest FFT bin in its range (low
+        # bands can be narrower than one bin, so they always get at least one)
+        bin_idx = np.searchsorted(freqs, self._spectrum_edges)
+        bands = np.array([
+            spectrum[a:max(b, a + 1)].max() if a < len(spectrum) else 0.0
+            for a, b in zip(bin_idx[:-1], bin_idx[1:])
+        ])
+
         chunk_dt = len(samples) / self._rate
         attack = 1 - math.exp(-chunk_dt * LEVEL_ATTACK_RATE)
         release = 1 - math.exp(-chunk_dt * LEVEL_RELEASE_RATE)
@@ -232,6 +271,16 @@ class AudioBeatAnalyzer:
             self.mid_level = self._smooth(self.mid_level, mid_norm, attack, release)
             self.treble_level = self._smooth(self.treble_level, treble_norm, attack, release)
             self.level = self._smooth(self.level, min(1.0, overall_rms * 6.0), attack, release)
+
+            # Per-band auto-gain with a shared floor, so quiet bands don't get
+            # amplified into pure noise during near-silence
+            self._spectrum_peaks = np.maximum(bands, self._spectrum_peaks * SPECTRUM_PEAK_DECAY)
+            floor = max(self._spectrum_peaks.max() * 0.12, SILENCE_FLOOR)
+            band_norm = np.minimum(1.0, bands / np.maximum(self._spectrum_peaks, floor))
+            s_attack = 1 - math.exp(-chunk_dt * SPECTRUM_ATTACK_RATE)
+            s_release = 1 - math.exp(-chunk_dt * SPECTRUM_RELEASE_RATE)
+            rates = np.where(band_norm > self.spectrum, s_attack, s_release)
+            self.spectrum = self.spectrum + (band_norm - self.spectrum) * rates
 
             # Fades on its own if beats stop coming, so a quiet/ambient
             # passage settles back toward calm within a couple of seconds
@@ -284,6 +333,7 @@ class AudioBeatAnalyzer:
                 "beat_strength": self.last_beat_strength,
                 "beat_intensity": self.beat_intensity,
                 "beat_rate": self.beat_rate,
+                "spectrum": self.spectrum.copy(),
             }
 
     def adjust_sensitivity(self, delta):
@@ -386,51 +436,212 @@ def _polygon_points(center_xy, radius, sides, rotation_deg):
     ]
 
 
-def draw_beat_effect(canvas, effect, now, center, base_radius, border_radius, glow_color):
+class Camera3D:
+    """Minimal perspective camera. World units are pixels at depth 0; +x right,
+    +y down, +z away from the viewer. `tilt` rotates the world about the x axis
+    so horizontal planes are seen from slightly above."""
+
+    def __init__(self, center, focal):
+        self.cx, self.cy = center
+        self.focal = focal
+        self.set_tilt(math.radians(CAMERA_TILT_DEG))
+
+    def set_tilt(self, tilt_rad):
+        self.cos_t = math.cos(tilt_rad)
+        self.sin_t = math.sin(tilt_rad)
+
+    def tilt(self, x, y, z):
+        """Rotate world point(s) about the x axis (works on floats or numpy arrays)."""
+        return x, y * self.cos_t - z * self.sin_t, y * self.sin_t + z * self.cos_t
+
+    def project(self, x, y, z):
+        """Screen x, screen y and perspective scale for point(s) already tilted."""
+        scale = self.focal / np.maximum(self.focal * 0.2, self.focal + z)
+        return self.cx + x * scale, self.cy + y * scale, scale
+
+
+def fibonacci_sphere(n):
+    """n evenly spread unit vectors, as an (n, 3) array."""
+    i = np.arange(n) + 0.5
+    phi = np.arccos(1 - 2 * i / n)
+    theta = np.pi * (1 + 5 ** 0.5) * i
+    return np.stack([np.cos(theta) * np.sin(phi), np.cos(phi), np.sin(theta) * np.sin(phi)], axis=1)
+
+
+SPHERE_UNIT = fibonacci_sphere(SPHERE_POINTS)
+
+
+def sphere_draw_items(cam, spectrum, radius, yaw_rad, mood, core_color, glow_color):
+    """Depth-sortable draw items for the point-cloud sphere. Each point is pushed
+    outward by the spectrum band matching its height — bass at the bottom pole,
+    treble at the top — so the sphere bulges and ripples with the music."""
+    n_bands = len(spectrum)
+    ux, uy, uz = SPHERE_UNIT[:, 0], SPHERE_UNIT[:, 1], SPHERE_UNIT[:, 2]
+    band_idx = np.clip(((uy + 1) / 2 * (n_bands - 1)).round().astype(int), 0, n_bands - 1)
+    r = radius * (1 + SPHERE_SPIKE * np.asarray(spectrum)[band_idx] * (0.5 + mood))
+
+    cos_y, sin_y = math.cos(yaw_rad), math.sin(yaw_rad)
+    x = (ux * cos_y - uz * sin_y) * r
+    z = (ux * sin_y + uz * cos_y) * r
+    y = uy * r
+    x, y, z = cam.tilt(x, y, z)
+    sx, sy, scale = cam.project(x, y, z)
+
+    near = np.clip(0.5 - z / (2 * radius * (1 + SPHERE_SPIKE)), 0.0, 1.0)  # 1 = front, 0 = back
+    front_color = lerp_color(core_color, WHITE, 0.35)
+    items = []
+    for i in range(SPHERE_POINTS):
+        nf = float(near[i])
+        color = (*lerp_color(glow_color, front_color, nf), int(45 + 210 * nf))
+        size = max(1, int(round(3.4 * float(scale[i]) * (0.55 + 0.6 * nf))))
+        items.append((float(z[i]), 0, (int(sx[i]), int(sy[i])), size, color))
+    return items
+
+
+def ring_draw_items(cam, spectrum, ring_radius, max_len, spin_rad, mood, core_color, glow_color, floor_y=0.0):
+    """Spectrum bars standing up out of a tilted ring around the sphere, mirrored
+    so bass sits at the front on both sides and treble meets at the back."""
+    n = len(spectrum)
+    total = n * 2
+    items = []
+    for i in range(total):
+        band = i if i < n else total - 1 - i
+        v = float(spectrum[band])
+        angle = spin_rad + math.pi / 2 + (i + 0.5) * (2 * math.pi / total)
+        bx, bz = math.cos(angle) * ring_radius, math.sin(angle) * ring_radius
+        length = 4 + v * max_len
+        x0, y0, z0 = cam.tilt(bx, floor_y, bz)
+        x1, y1, z1 = cam.tilt(bx, floor_y - length, bz)
+        sx0, sy0, s0 = cam.project(x0, y0, z0)
+        sx1, sy1, _ = cam.project(x1, y1, z1)
+        nf = max(0.0, min(1.0, 0.5 - z0 / (2 * ring_radius)))
+        color = (*lerp_color(glow_color, core_color, v), int((70 + 185 * min(1.0, v * (0.6 + mood))) * (0.45 + 0.55 * nf)))
+        width = max(2, int(round(4 * float(s0))))
+        items.append((z0, 1, (sx0, sy0), (sx1, sy1), width, color))
+    return items
+
+
+class Spark:
+    """A streak flung out from the sphere on a beat, moving in full 3D so it
+    shrinks as it flies away from the viewer and grows as it comes closer."""
+    __slots__ = ("x", "y", "z", "vx", "vy", "vz", "life", "max_life", "color")
+
+    def __init__(self, radius, speed, color):
+        d = np.random.normal(size=3)
+        d /= np.linalg.norm(d) + 1e-9
+        self.x, self.y, self.z = (float(c) * radius for c in d)
+        self.vx, self.vy, self.vz = (float(c) * speed for c in d)
+        self.max_life = random.uniform(*SPARK_LIFE)
+        self.life = self.max_life
+        self.color = color
+
+    def update(self, dt):
+        drag = math.exp(-dt * SPARK_DRAG)
+        self.vx *= drag
+        self.vy *= drag
+        self.vz *= drag
+        self.x += self.vx * dt
+        self.y += self.vy * dt
+        self.z += self.vz * dt
+        self.life -= dt
+        return self.life > 0
+
+    def draw_item(self, cam):
+        t = self.life / self.max_life
+        alpha = int(255 * t * t)
+        if alpha <= 4:
+            return None
+        hx, hy, hz = cam.tilt(self.x, self.y, self.z)
+        tx, ty, tz = cam.tilt(self.x - self.vx * 0.04, self.y - self.vy * 0.04, self.z - self.vz * 0.04)
+        sx0, sy0, scale = cam.project(hx, hy, hz)
+        sx1, sy1, _ = cam.project(tx, ty, tz)
+        return (hz, 1, (sx1, sy1), (sx0, sy0), max(1, int(round(2.2 * float(scale)))), (*self.color, alpha))
+
+
+def draw_beat_effect_3d(canvas, cam, effect, now, base_radius, floor_reach, glow_color, floor_y=0.0):
+    """A beat shockwave travelling across the tilted floor plane (ring, polygon
+    or spikes), out to `floor_reach` and then echoing faintly back in."""
     elapsed = effect.elapsed(now)
     if elapsed >= effect.total_duration():
         return False
 
     if elapsed < effect.outbound_duration:
-        # Outbound leg: travels from the blob's edge out to the screen border
         t = elapsed / effect.outbound_duration
-        eased = 1 - (1 - t) ** 2  # ease-out
-        radius = base_radius + eased * (border_radius - base_radius)
+        radius = base_radius + (1 - (1 - t) ** 2) * (floor_reach - base_radius)
         alpha = min(255, int(160 * effect.strength * (1 - t * 0.4)))
-        width = max(2, int(4 * (1 - t) + 1))
+        width = 3
     else:
-        # Rebound leg: a faint echo travels back inward from the border
         t = (elapsed - effect.outbound_duration) / effect.rebound_duration
-        eased = t * t  # ease-in, as if accelerating back toward the blob
-        radius = border_radius - eased * (border_radius - base_radius)
+        radius = floor_reach - t * t * (floor_reach - base_radius)
         alpha = min(255, int(160 * effect.strength * RIPPLE_REBOUND_ALPHA_SCALE * (1 - t)))
-        width = max(1, int(2 * (1 - t) + 1))
-
-    radius = int(radius)
+        width = 2
     if radius <= 0 or alpha <= 0:
         return True
 
-    rotation = effect.rotation_offset + elapsed * effect.spin_speed
-    pad = width * 2 + 4
-    surf_size = radius * 2 + pad * 2
-    surf = pygame.Surface((surf_size, surf_size), pygame.SRCALPHA)
-    surf_center = (surf_size / 2, surf_size / 2)
+    rot = math.radians(effect.rotation_offset + elapsed * effect.spin_speed)
     color = (*glow_color, alpha)
 
-    if effect.kind == "polygon":
-        pygame.draw.polygon(surf, color, _polygon_points(surf_center, radius, effect.sides, rotation), width)
-    elif effect.kind == "spikes":
-        inner_radius = radius * 0.55
-        for i in range(effect.spike_count):
-            angle = math.radians(rotation + i * (360 / effect.spike_count))
-            start = (surf_center[0] + inner_radius * math.cos(angle), surf_center[1] + inner_radius * math.sin(angle))
-            end = (surf_center[0] + radius * math.cos(angle), surf_center[1] + radius * math.sin(angle))
-            pygame.draw.line(surf, color, start, end, width)
-    else:
-        pygame.draw.circle(surf, color, surf_center, radius, width)
+    def floor_point(r, a):
+        x, y, z = cam.tilt(math.cos(a) * r, floor_y, math.sin(a) * r)
+        sx, sy, _ = cam.project(x, y, z)
+        return (sx, sy)
 
-    canvas.blit(surf, surf.get_rect(center=center))
+    if effect.kind == "spikes":
+        for i in range(effect.spike_count):
+            a = rot + i * (2 * math.pi / effect.spike_count)
+            pygame.draw.line(canvas, color, floor_point(radius * 0.55, a), floor_point(radius, a), width)
+    else:
+        if effect.kind == "polygon":
+            # subdivide each edge so the perspective bends it correctly
+            corners = [(math.cos(rot + k * 2 * math.pi / effect.sides) * radius,
+                        math.sin(rot + k * 2 * math.pi / effect.sides) * radius) for k in range(effect.sides)]
+            pts = []
+            for k in range(effect.sides):
+                (ax, az), (bx, bz) = corners[k], corners[(k + 1) % effect.sides]
+                for j in range(8):
+                    f = j / 8
+                    x, y, z = cam.tilt(ax + (bx - ax) * f, floor_y, az + (bz - az) * f)
+                    sx, sy, _ = cam.project(x, y, z)
+                    pts.append((sx, sy))
+        else:
+            pts = [floor_point(radius, rot + k * (2 * math.pi / 72)) for k in range(72)]
+        pygame.draw.lines(canvas, color, True, pts, width)
     return True
+
+
+def draw_scene_items(canvas, items):
+    """Painter's algorithm: draw far items first so near ones overlap them."""
+    items.sort(key=lambda it: -it[0])
+    for it in items:
+        if it[1] == 0:
+            pygame.draw.circle(canvas, it[4], it[2], it[3])
+        elif it[1] == 1:
+            _, _, a, b, width, color = it
+            pygame.draw.line(canvas, color, a, b, width)
+            if width >= 3:
+                r = width // 2
+                pygame.draw.circle(canvas, color, (int(a[0]), int(a[1])), r)
+                pygame.draw.circle(canvas, color, (int(b[0]), int(b[1])), r)
+        else:
+            surf = it[2]
+            canvas.blit(surf, surf.get_rect(center=it[3]))
+
+
+def apply_bloom(canvas, out):
+    """Soft bloom: blur a tiny copy of the frame, scale it back up, and lay it
+    underneath the crisp frame so every bright shape gets a smooth halo."""
+    w, h = canvas.get_size()
+    small_size = (max(1, w // BLOOM_DOWNSCALE), max(1, h // BLOOM_DOWNSCALE))
+    tiny_size = (max(1, small_size[0] // 2), max(1, small_size[1] // 2))
+    small = pygame.transform.smoothscale(canvas, small_size)
+    small = pygame.transform.smoothscale(small, tiny_size)
+    small = pygame.transform.smoothscale(small, small_size)
+    big = pygame.transform.smoothscale(small, (w, h))
+    out.fill((0, 0, 0, 0))
+    for _ in range(BLOOM_PASSES):
+        out.blit(big, (0, 0))
+    out.blit(canvas, (0, 0))
+    return out
 
 
 def build_blob_surface(radius, core_color, glow_color, glow_alpha_scale):
@@ -635,11 +846,15 @@ def run_popup(analyzer):
 
     layered_window = LayeredWindow(window.hwnd, WIDTH, HEIGHT) if window.enabled else None
     canvas = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
+    bloom_canvas = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
+    bloom_on = True
+    sparks = []
+    cam = Camera3D((WIDTH // 2, HEIGHT // 2), min(WIDTH, HEIGHT) * CAMERA_FOCAL_FRAC)
 
     pygame.key.set_repeat(300, 50)
     clock = pygame.time.Clock()
 
-    hint_font = pygame.font.SysFont("consolas", 15)
+    hint_font = pygame.font.SysFont("segoeuisemibold,segoeui,arial", 15)
 
     mouse_down_pos = None
     drag_started = False
@@ -682,6 +897,9 @@ def run_popup(analyzer):
                 if event.key == pygame.K_c:
                     hue = random.uniform(0, 360)
 
+                if event.key == pygame.K_b:
+                    bloom_on = not bloom_on
+
                 if event.key == pygame.K_UP:
                     analyzer.adjust_sensitivity(-SENSITIVITY_STEP)
 
@@ -722,7 +940,8 @@ def run_popup(analyzer):
         target_mood = max(0.0, min(1.0, 0.45 * snap["level"] + 0.30 * beat_intensity_norm + 0.25 * beat_rate_norm))
         mood += (target_mood - mood) * min(1.0, dt * 2.0)
 
-        if snap["beat_count"] != last_beat_count:
+        beat_fired = snap["beat_count"] != last_beat_count
+        if beat_fired:
             last_beat_count = snap["beat_count"]
             pulse = min(1.6, pulse + snap["beat_strength"] * (0.35 + mood * 0.9))
             effects.append(BeatEffect(snap["beat_strength"], mood))
@@ -744,39 +963,53 @@ def run_popup(analyzer):
         base_radius = min(WIDTH, HEIGHT) * BASE_BLOB_FRAC
         radius = base_radius * (1 + snap["level"] * 0.5 + pulse * 0.8)
 
+        if beat_fired:
+            spark_count = int((6 + snap["treble"] * 22) * (0.5 + mood))
+            for _ in range(spark_count):
+                speed = random.uniform(260, 720) * (0.6 + mood * 0.8)
+                color = lerp_color(glow_color, WHITE, random.uniform(0.0, 0.6))
+                sparks.append(Spark(radius, speed, color))
+            del sparks[:-MAX_SPARKS]
+        sparks[:] = [sp for sp in sparks if sp.update(dt)]
+
         # -----------------------------------------
         # DRAW
         # -----------------------------------------
-        canvas.fill((0, 0, 0, 0))
+        canvas.fill((*glow_color, 0))
         center = (WIDTH // 2, HEIGHT // 2)
-        border_radius = min(center[0], WIDTH - center[0], center[1], HEIGHT - center[1])
+        # Camera gently nods with the bass so the whole scene breathes
+        cam.set_tilt(math.radians(CAMERA_TILT_DEG + 4 * math.sin(now * 0.35) + snap["bass"] * 3))
+        floor_reach = max(WIDTH, HEIGHT) * FLOOR_REACH_FRAC
+        floor_y = base_radius * FLOOR_DROP_MULT * SPHERE_SIZE_MULT
 
         draw_audio_wave(
             canvas, snap["bass"], snap["treble"], wave_phase_slow, wave_phase_fast, WIDTH, HEIGHT, wave_margin,
             pulse, glow_color, core_color, flash_t,
         )
 
+        # Floor shockwaves sit under everything else
         effects[:] = [
-            e for e in effects if draw_beat_effect(canvas, e, now, center, radius, border_radius, glow_color)
+            e for e in effects if draw_beat_effect_3d(canvas, cam, e, now, radius * RING_RADIUS_MULT, floor_reach, glow_color, floor_y)
         ]
 
-        # Slow outer ring, its radius/brightness riding the mid band, sparkling with treble
-        ring_radius = int(radius * 1.7 + snap["mid"] * 24)
-        ring_alpha = int((50 + snap["treble"] * 120) * (0.35 + mood * 0.9))
-        ring_surf = pygame.Surface((ring_radius * 2 + 8, ring_radius * 2 + 8), pygame.SRCALPHA)
-        dash_count = 18
-        for i in range(dash_count):
-            angle = math.radians(rotation_angle + i * (360 / dash_count))
-            if (i + int(rotation_angle / 20)) % 3 == 0:
-                continue
-            x = ring_surf.get_width() // 2 + math.cos(angle) * ring_radius
-            y = ring_surf.get_height() // 2 + math.sin(angle) * ring_radius
-            pygame.draw.circle(ring_surf, (*glow_color, ring_alpha), (int(x), int(y)), 3)
-        canvas.blit(ring_surf, ring_surf.get_rect(center=center))
+        yaw = math.radians(rotation_angle)
+        items = sphere_draw_items(cam, snap["spectrum"], radius * SPHERE_SIZE_MULT, yaw, mood, core_color, glow_color)
+        items += ring_draw_items(
+            cam, snap["spectrum"], base_radius * RING_RADIUS_MULT * SPHERE_SIZE_MULT,
+            min(WIDTH, HEIGHT) * 0.075 * (0.55 + mood * 0.7),
+            -yaw * 0.35, mood, core_color, glow_color, floor_y,
+        )
+        for sp in sparks:
+            item = sp.draw_item(cam)
+            if item is not None:
+                items.append(item)
 
+        # Glowing core at the sphere's centre, depth-sorted with everything else
         glow_alpha_scale = min(1.0, 0.4 + mood * 0.4 + flash_t * 0.4)
-        blob_surf = build_blob_surface(int(radius), core_color, glow_color, glow_alpha_scale=glow_alpha_scale)
-        canvas.blit(blob_surf, blob_surf.get_rect(center=center))
+        core_surf = build_blob_surface(int(radius * 0.6), core_color, glow_color, glow_alpha_scale=glow_alpha_scale)
+        items.append((0.0, 2, core_surf, center))
+
+        draw_scene_items(canvas, items)
 
         hint_elapsed = now - start_time
         if hint_elapsed > HINT_FADE_START_SEC:
@@ -786,14 +1019,16 @@ def run_popup(analyzer):
             hint_alpha = 220
         draw_text_centered(
             hint_font,
-            f"ESC quit  ·  drag to move  ·  UP/DOWN sensitivity ({analyzer.sensitivity:.2f})  ·  C color",
+            f"ESC quit  ·  drag to move  ·  UP/DOWN sensitivity ({analyzer.sensitivity:.2f})  ·  C color  ·  B bloom ({'on' if bloom_on else 'off'})",
             DIM, HEIGHT - 24, alpha=hint_alpha,
         )
 
+        frame = apply_bloom(canvas, bloom_canvas) if bloom_on else canvas
+
         if layered_window is not None:
-            layered_window.present(canvas)
+            layered_window.present(frame)
         else:
-            screen.blit(canvas, (0, 0))
+            screen.blit(frame, (0, 0))
             pygame.display.flip()
 
     if layered_window is not None:
