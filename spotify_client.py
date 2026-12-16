@@ -267,6 +267,7 @@ def _track_info(item):
         "title": item.get("name") or "",
         "artist": ", ".join(a.get("name", "") for a in item.get("artists") or []),
         "art_url": images[0]["url"] if images else None,
+        "isrc": (item.get("external_ids") or {}).get("isrc"),  # ID of this exact recording
     }
 
 

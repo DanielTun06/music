@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pygame
@@ -19,6 +20,7 @@ import requests
 import syncedlyrics
 import yt_dlp
 
+import mood as song_mood
 import spotify_client
 import zawgyi
 
@@ -32,7 +34,7 @@ if IS_WINDOWS:
 # -------------------------------------------------
 # Placeholder size — replaced with the actual screen resolution at startup (see run_popup)
 WIDTH, HEIGHT = 900, 600
-FPS = 60
+FPS = 120
 
 # How many seconds before a line's timestamp it's allowed to start easing into view
 PREROLL_SEC = 2.0
@@ -97,7 +99,114 @@ LEAF_COLORS = [(214, 138, 96), (226, 170, 110), (190, 120, 100), (232, 196, 140)
 NOTE_COLORS = [(255, 0, 30), (255, 40, 60)]
 NOTE_GLYPHS = ["♪", "♫"]
 
-WEATHER_MODES = ["notes", "snow", "leaves", "off"]
+WEATHER_MODES = ["mood", "notes", "snow", "leaves", "off"]  # "mood" = whatever suits the song
+
+
+# -------------------------------------------------
+# MOOD STYLES
+# -------------------------------------------------
+# One look per mood (see mood.py for how a song's mood is guessed). The colours
+# still come from the cover; `tint` only leans them toward the mood.
+#   font / italic / bold / size   lettering for Latin + Cyrillic; other scripts keep
+#                                 their own font (bold applies where one exists)
+#   chinese                       lettering for Chinese, best first; several of these only
+#                                 have simplified characters (see MultiScriptFont.fit_chinese)
+#   type_ms                       typing speed, ms per letter
+#   tilt / sway                   how crooked a card sits and how much it floats
+#   text                          how the words are drawn: shadow, glow or glitch
+#   pulse                         (beats per second, strength) of the glow's throb
+CALM_STYLE = {
+    "font": None, "chinese": [], "italic": False, "bold": False, "size": 28,
+    "tint": None, "tint_amount": 0.0, "saturation": 1.0,
+    "radius": CARD_CORNER_RADIUS, "glass_alpha": CARD_GLASS_ALPHA,
+    "type_ms": TYPE_MS_PER_CHAR, "tilt": 1.0, "sway": 1.0,
+    "text": "shadow", "pulse": None, "particles": "notes", "spawn": 0.15,
+}
+MOOD_STYLES = {
+    "calm": CALM_STYLE,
+    "romantic": {
+        **CALM_STYLE, "font": "Segoe Script", "chinese": ["STXingkai", "FZShuTi", "STKaiti"], "bold": True, "size": 26,
+        "tint": (255, 120, 165), "tint_amount": 0.22,
+        "radius": 44, "type_ms": 60, "tilt": 0.5, "sway": 1.4,
+        "text": "glow", "pulse": (1.1, 0.35), "particles": "hearts", "spawn": 0.07,
+    },
+    "chaotic": {
+        **CALM_STYLE, "font": "Bahnschrift", "bold": True, "size": 31,
+        "saturation": 1.5, "radius": 3, "glass_alpha": 215,
+        "type_ms": 18, "tilt": 1.9, "sway": 1.6,
+        "text": "glitch", "pulse": (2.1, 0.30), "particles": "shards", "spawn": 0.40,
+    },
+    "moody": {
+        **CALM_STYLE, "font": "Georgia", "chinese": ["STKaiti", "STFangsong"], "italic": True, "size": 27,
+        "tint": (84, 118, 185), "tint_amount": 0.30, "saturation": 0.75,
+        "radius": 14, "glass_alpha": 175, "type_ms": 75, "tilt": 0.25, "sway": 0.6,
+        "particles": "rain", "spawn": 0.75,
+    },
+    "hype": {
+        **CALM_STYLE, "font": "Segoe UI Black", "italic": True, "bold": True, "size": 30,
+        "saturation": 1.25, "radius": 10, "glass_alpha": 220,
+        "type_ms": 26, "tilt": 0.8, "sway": 0.8,
+        "pulse": (1.6, 0.35), "particles": "embers", "spawn": 0.30,
+    },
+    "happy": {
+        **CALM_STYLE, "font": "Segoe Print", "chinese": ["STHupo", "YouYuan"], "bold": True, "size": 26,
+        "tint": (255, 205, 90), "tint_amount": 0.20, "saturation": 1.2,
+        "radius": 36, "type_ms": 38, "tilt": 1.1, "sway": 2.2,
+        "particles": "confetti", "spawn": 0.16,
+    },
+}
+
+
+# Several versions of each mood, so two songs with the same mood still look different.
+# The popup works through them in turn. Each one replaces parts of the mood's style.
+MOOD_VARIANTS = {
+    "calm": [
+        {},
+        {"particles": "stars", "spawn": 0.10, "chinese": ["YouYuan"], "radius": 40},
+        {"particles": "bubbles", "spawn": 0.08, "chinese": ["STXihei"], "radius": 18},
+    ],
+    "romantic": [
+        {},
+        {"particles": "petals", "spawn": 0.13, "chinese": ["STXinwei", "STKaiti"], "font": "Gabriola",
+         "size": 36, "radius": 26},
+        {"particles": "stars", "spawn": 0.12, "chinese": ["FZShuTi", "STKaiti"], "font": "Segoe Print"},
+    ],
+    "chaotic": [
+        {},
+        {"particles": "embers", "font": "Consolas", "size": 28, "radius": 0},
+        {"particles": "shards", "spawn": 0.55, "font": "Impact", "radius": 22},
+    ],
+    "moody": [
+        {},
+        {"particles": "snow", "spawn": 0.22, "chinese": ["STFangsong"], "font": "Palatino Linotype", "radius": 30},
+        {"particles": "petals", "spawn": 0.07, "chinese": ["STZhongsong"], "font": "Cambria", "radius": 4},
+    ],
+    "hype": [
+        {},
+        {"particles": "shards", "spawn": 0.22, "chinese": ["LiSu", "STLiti"], "font": "Impact", "radius": 2},
+        {"particles": "stars", "spawn": 0.20, "chinese": ["STHupo"], "radius": 26},
+    ],
+    "happy": [
+        {},
+        {"particles": "bubbles", "spawn": 0.14, "chinese": ["YouYuan"], "radius": 50},
+        {"particles": "petals", "spawn": 0.16, "chinese": ["FZYaoTi", "YouYuan"], "font": "Ink Free", "size": 30},
+    ],
+}
+
+
+def build_style(mood, variant=0, energy=0.5):
+    """The finished look for one song. `energy` (0..1, measured from its sound)
+    makes a livelier song type, move and throw off particles faster."""
+    style = {**MOOD_STYLES[mood], "mood": mood}
+    style.update(MOOD_VARIANTS[mood][variant % len(MOOD_VARIANTS[mood])])
+    lively = 0.6 + 0.8 * energy  # 0.6x for a ballad ... 1.4x for a club track
+    style["type_ms"] = style["type_ms"] / lively
+    style["sway"] = style["sway"] * lively
+    style["tilt"] = style["tilt"] * lively
+    style["spawn"] = style["spawn"] * lively
+    if style["pulse"]:
+        style["pulse"] = (style["pulse"][0] * lively, style["pulse"][1])
+    return style
 
 
 def load_offset():
@@ -363,7 +472,7 @@ class TrackLoader:
 
     def __init__(self):
         self._lock = threading.Lock()
-        self._result = None  # (track, lyric_lines, art_bytes) once a load finishes
+        self._result = None  # (track, lyric_lines, art_bytes, mood, energy) once a load finishes
         self.loading_id = None
 
     def load(self, track):
@@ -371,6 +480,10 @@ class TrackLoader:
         threading.Thread(target=self._work, args=(track,), daemon=True).start()
 
     def _work(self, track):
+        # Genre and sound are looked up alongside the lyrics, so they barely add any wait
+        pool = ThreadPoolExecutor(1)
+        about = pool.submit(song_mood.look_up, track["title"], track["artist"], track.get("isrc"))
+        pool.shutdown(wait=False)
         try:
             lyric_lines = get_lyrics(track["title"], track["artist"], track["id"])
         except Exception:
@@ -383,10 +496,14 @@ class TrackLoader:
                 art_bytes = resp.content
             except Exception:
                 pass
+        try:
+            mood, energy = song_mood.detect_mood(track["title"], lyric_lines, *about.result(timeout=20))
+        except Exception:
+            mood, energy = "calm", 0.5
         with self._lock:
             # ignore results for a song that was already skipped past
             if track["id"] == self.loading_id:
-                self._result = (track, lyric_lines or [], art_bytes)
+                self._result = (track, lyric_lines or [], art_bytes, mood, energy)
 
     def take_result(self):
         with self._lock:
@@ -499,6 +616,20 @@ def extract_palette(art_surface):
     return {"main": main, "second": second, "dark": dark}
 
 
+def apply_mood_to_palette(palette, style):
+    """Lean the cover's colours toward the song's mood (pinker, greyer, more vivid...)."""
+    def shift(color):
+        if style["tint"]:
+            color = lerp_color(color, style["tint"], style["tint_amount"])
+        h, sat, val = colorsys.rgb_to_hsv(*(c / 255 for c in color))
+        return _hsv_to_rgb255(h, sat * style["saturation"], val)
+
+    dark = palette["dark"]
+    if style["tint"]:
+        dark = lerp_color(dark, lerp_color((0, 0, 0), style["tint"], 0.16), style["tint_amount"])
+    return {"main": shift(palette["main"]), "second": shift(palette["second"]), "dark": dark}
+
+
 def lerp_palette(pal_a, pal_b, t):
     return {k: lerp_color(pal_a[k], pal_b[k], t) for k in pal_a}
 
@@ -542,6 +673,56 @@ def blit_shadow_text(surface, font, text, pos, text_color, shadow_alpha=70):
     return main_rect
 
 
+def blit_glitch_text(surface, font, text, pos, text_color, color_a, color_b, split):
+    """Text with its colours torn apart sideways, like a broken screen."""
+    for color, dx in ((color_a, -split), (color_b, split)):
+        ghost = font.render(text, True, color)
+        ghost.set_alpha(190)
+        surface.blit(ghost, ghost.get_rect(midleft=(pos[0] + dx, pos[1])))
+
+    main_surf = font.render(text, True, text_color)
+    main_rect = main_surf.get_rect(midleft=pos)
+    surface.blit(main_surf, main_rect)
+    return main_rect
+
+
+def shift_random_slices(surface, rng, count=3, max_shift=14):
+    """Knock a few horizontal strips of the surface sideways."""
+    w, h = surface.get_size()
+    for _ in range(count):
+        strip = pygame.Rect(0, rng.randrange(0, max(1, h - 18)), w, rng.randint(5, 16))
+        piece = surface.subsurface(strip).copy()
+        surface.fill((0, 0, 0, 0), strip)
+        surface.blit(piece, (rng.randint(-max_shift, max_shift), strip.y))
+
+
+_heart_cache = {}
+
+
+def heart_surface(size, color):
+    """A filled heart about `size` px wide (drawn big, then shrunk so it's smooth)."""
+    size = max(4, int(size))
+    color = tuple(c // 8 * 8 for c in color)
+    heart = _heart_cache.get((size, color))
+    if heart is None:
+        big = size * 4
+        points = []
+        for i in range(60):
+            a = math.tau * i / 60
+            x = 16 * math.sin(a) ** 3
+            y = 13 * math.cos(a) - 5 * math.cos(2 * a) - 2 * math.cos(3 * a) - math.cos(4 * a)
+            points.append((big / 2 + x * big / 34, big * 0.46 - y * big / 34))
+        # start from the transparent version of the colour so the edge doesn't go dark
+        surf = pygame.Surface((big, big), pygame.SRCALPHA)
+        surf.fill((*color, 0))
+        pygame.draw.polygon(surf, (*color, 255), points)
+        heart = pygame.transform.smoothscale(surf, (size, size))
+        if len(_heart_cache) > 200:
+            _heart_cache.clear()
+        _heart_cache[(size, color)] = heart
+    return heart
+
+
 def soft_blur(surface, factor=10):
     """Cheap smooth blur: shrink then re-enlarge with smoothscale. Works on
     per-pixel-alpha surfaces, so shadows fade out with no visible steps."""
@@ -554,7 +735,7 @@ def soft_blur(surface, factor=10):
 _glow_cache = {}
 
 
-def build_card_glow_surface(card_w, card_h, color, alpha_scale=1.0):
+def build_card_glow_surface(card_w, card_h, color, alpha_scale=1.0, radius=CARD_CORNER_RADIUS):
     """Build a soft, blurred drop shadow + faint accent bloom sized to an unrotated
     card_w x card_h box, as its own Surface — so the caller can rotate it together
     with the card to keep the glow aligned with its tilt."""
@@ -564,19 +745,19 @@ def build_card_glow_surface(card_w, card_h, color, alpha_scale=1.0):
     # The blurred shape only depends on size + color, so cache it (blurring every
     # frame would be wasteful); the fade is applied per-frame via set_alpha below
     color = tuple(c // 12 * 12 for c in color)  # quantize so aging hits the cache
-    key = (card_w, card_h, color)
+    key = (card_w, card_h, color, radius)
     base = _glow_cache.get(key)
     if base is None:
         base = pygame.Surface((surf_w, surf_h), pygame.SRCALPHA)
         # accent bloom, slightly larger than the card
         pygame.draw.rect(
             base, (*color, 70), (pad - 10, pad - 10, card_w + 20, card_h + 20),
-            border_radius=CARD_CORNER_RADIUS + 10,
+            border_radius=radius + 10,
         )
         # dark shadow, offset downward so the glass reads as floating
         pygame.draw.rect(
             base, (0, 0, 0, 95), (pad, pad + 12, card_w, card_h),
-            border_radius=CARD_CORNER_RADIUS,
+            border_radius=radius,
         )
         base = soft_blur(base, factor=12)
         if len(_glow_cache) > 64:
@@ -599,7 +780,7 @@ def smoothstep(t):
 # MULTI-SCRIPT TEXT RENDERING
 # -------------------------------------------------
 # Segoe UI (the card font) only has glyphs for Latin/Greek/Cyrillic, so lyrics
-# in CJK, Hangul, Arabic, Thai, Devanagari, etc. would otherwise render as
+# in CJK, Hangul, Arabic, Myanmar, etc. would otherwise render as
 # empty tofu boxes. Map Unicode blocks to Windows fonts that actually have
 # those glyphs, and fall back to those on a per-character basis.
 SCRIPT_FONT_NAMES = {
@@ -608,11 +789,10 @@ SCRIPT_FONT_NAMES = {
     "korean": ["Malgun Gothic", "Gulim", "Batang"],
     "arabic": ["Segoe UI", "Tahoma", "Arial"],
     "hebrew": ["Segoe UI", "Tahoma", "Arial"],
-    "thai": ["Leelawadee UI", "Tahoma"],
-    "devanagari": ["Nirmala UI", "Mangal"],
     "indic": ["Nirmala UI"],
     "myanmar": ["Myanmar Text", "Padauk", "Noto Sans Myanmar"],  # Unicode-encoded Myanmar; Zawgyi text needs separate conversion
     "armenian_georgian": ["Segoe UI"],
+    # English, German, Dutch and other Latin-alphabet languages, plus Russian (Cyrillic)
     "default": ["Segoe UI Semibold", "Segoe UI", "Arial"],
 }
 
@@ -621,18 +801,16 @@ def _char_script_key(ch):
     cp = ord(ch)
     if 0x4E00 <= cp <= 0x9FFF or 0x3400 <= cp <= 0x4DBF or 0xF900 <= cp <= 0xFAFF:
         return "cjk"
-    if 0x3040 <= cp <= 0x30FF:
+    if 0x3040 <= cp <= 0x30FF or 0xFF65 <= cp <= 0xFF9F:
         return "japanese_kana"
+    if 0x3000 <= cp <= 0x303F or 0xFF00 <= cp <= 0xFFEF:
+        return "cjk"  # full-width punctuation: ，。！？「」
     if 0xAC00 <= cp <= 0xD7A3 or 0x1100 <= cp <= 0x11FF:
         return "korean"
     if 0x0600 <= cp <= 0x06FF or 0x0750 <= cp <= 0x077F:
         return "arabic"
     if 0x0590 <= cp <= 0x05FF:
         return "hebrew"
-    if 0x0E00 <= cp <= 0x0E7F:
-        return "thai"
-    if 0x0900 <= cp <= 0x097F:
-        return "devanagari"
     if 0x0980 <= cp <= 0x0DFF:  # Bengali through Sinhala
         return "indic"
     if 0x1000 <= cp <= 0x109F or 0xA9E0 <= cp <= 0xA9FF or 0xAA60 <= cp <= 0xAA7F:
@@ -643,9 +821,8 @@ def _char_script_key(ch):
 
 
 # Scripts whose letters change shape/position depending on their neighbours
-# (Myanmar medials, ေ before the consonant, stacked consonants; Thai/Hindi
-# vowel marks). SDL_ttf only does that "shaping" when told the script.
-SCRIPT_SHAPING = {"myanmar": "Mymr", "thai": "Thai", "devanagari": "Deva"}
+# (Myanmar medials, ေ before the consonant, stacked consonants). SDL_ttf only does that "shaping" when told the script.
+SCRIPT_SHAPING = {"myanmar": "Mymr"}
 
 MYANMAR_VIRAMA = "\u1039"  # stacks the next consonant under this one (ကမ္ဘာ)
 MYANMAR_ASAT = "\u103a"    # kills a consonant's vowel; that consonant ends the previous syllable
@@ -681,15 +858,62 @@ def text_units(text):
 class MultiScriptFont:
     """Drop-in replacement for a pygame Font that picks a fallback font per
     character based on Unicode script, so a single lyric line can mix Latin,
-    CJK, Hangul, Arabic, Thai, Devanagari, etc. and still render correctly.
+    CJK, Hangul, Arabic, Myanmar, etc. and still render correctly.
     Exposes the render()/size()/get_height() subset of the Font API that the
     rest of this file actually uses."""
 
-    def __init__(self, size, bold=False):
+    def __init__(self, size, bold=False, name=None, italic=False, chinese=()):
+        """`name` is an optional decorative font for Latin/Cyrillic text. Any
+        letter it doesn't have falls back to the plain default font."""
         self.size_px = size
         self.bold = bold
         self._fonts = {}
-        self._default = self._get_font("default")
+        self._has_glyph = {}
+        self._styled = None
+        path = pygame.font.match_font(name, bold=bold, italic=italic) if name else None
+        if path:
+            self._styled = pygame.font.Font(path, size)
+            self._missing_box = self._pixels("\uffff")
+        self._default = self._styled or self._get_font("default")
+
+        self._chinese_fonts = []
+        for chinese_name in chinese:
+            path = pygame.font.match_font(chinese_name)
+            if path:
+                # brush/kai letters are drawn smaller than Latin ones, so scale them up
+                self._chinese_fonts.append(pygame.font.Font(path, round(size * 1.15)))
+        self._chinese = None
+        self._chinese_has = set()
+
+    def fit_chinese(self, text):
+        """Pick the decorative Chinese font for a whole song: the first one that has
+        every character in it, so a line never mixes two styles. Japanese songs keep
+        their normal font, since these have no matching kana."""
+        self._chinese = None
+        keys = {ch: _char_script_key(ch) for ch in set(text)}
+        if "japanese_kana" in keys.values():
+            return
+        chinese = [ch for ch, key in keys.items() if key == "cjk"]
+        needed = [ch for ch in chinese if ch.isalpha()]  # odd punctuation may come from another font
+        for font in self._chinese_fonts if needed else []:
+            def pixels(ch):
+                return pygame.image.tobytes(font.render(ch, True, WHITE), "RGBA")
+
+            missing_box = pixels("\uffff")
+            if all(pixels(ch) != missing_box for ch in needed):
+                self._chinese = font
+                self._chinese_has = {ch for ch in chinese if pixels(ch) != missing_box}
+                return
+
+    def _pixels(self, ch):
+        return pygame.image.tobytes(self._styled.render(ch, True, WHITE), "RGBA")
+
+    def _styled_has(self, ch):
+        """Does the decorative font really contain this letter? (Font.metrics()
+        doesn't tell: it also reports the empty-box placeholder.)"""
+        if ch not in self._has_glyph:
+            self._has_glyph[ch] = self._pixels(ch) != self._missing_box
+        return self._has_glyph[ch]
 
     def _get_font(self, script_key):
         font = self._fonts.get(script_key)
@@ -716,7 +940,12 @@ class MultiScriptFont:
     def _font_for_char(self, ch):
         if ch.isspace():
             return self._default
-        return self._get_font(_char_script_key(ch))
+        script_key = _char_script_key(ch)
+        if script_key == "default" and self._styled and self._styled_has(ch):
+            return self._styled
+        if self._chinese and ch in self._chinese_has:
+            return self._chinese
+        return self._get_font(script_key)
 
     def _split_runs(self, text):
         runs = []
@@ -769,12 +998,23 @@ class MultiScriptFont:
         return composite
 
 
+CLOSING_PUNCTUATION = set("”’\"'.,!?:;)]}…，。！？：；、）】》」』၊။")
+
+
 def _wrap_word_by_char(font, word, max_width, lines):
     """Break a single 'word' character-by-character instead of all at once —
-    needed for scripts like CJK/Thai that don't use spaces, where a whole
+    needed for scripts like CJK/Myanmar that don't use spaces, where a whole
     line can otherwise arrive as one unbreakable chunk wider than the card."""
+    units = []
+    for unit in text_units(word):
+        # never start a line with closing punctuation, e.g. a lonely ”
+        if units and all(ch in CLOSING_PUNCTUATION for ch in unit):
+            units[-1] += unit
+        else:
+            units.append(unit)
+
     current = ""
-    for ch in text_units(word):
+    for ch in units:
         trial = current + ch
         if font.size(trial)[0] <= max_width or not current:
             current = trial
@@ -794,7 +1034,7 @@ def wrap_text(font, text, max_width):
         if font.size(trial)[0] <= max_width:
             current = trial
         elif font.size(word)[0] > max_width:
-            # The word alone is wider than the card (long unbroken CJK/Thai/
+            # The word alone is wider than the card (long unbroken CJK/
             # Myanmar run) — break it by syllable/character instead of letting
             # it overflow, even when it's the very first word of the line.
             if current:
@@ -847,6 +1087,8 @@ class LyricCard:
         # One-shot overshoot that decays away during the card's first ~12% of
         # life, so it settles into its ambient float instead of starting stiff
         self.entrance_sign = random.choice((-1, 1))
+        self.layout = None  # cached line breaks, see draw_lyric_card
+        self.seed = random.randrange(1 << 16)  # so two glitching cards don't twitch together
 
     def retire(self, synced_elapsed):
         if self.retiring_since is not None:
@@ -856,13 +1098,55 @@ class LyricCard:
         self.retiring_start_progress = min(1.0, elapsed_so_far / self.duration)
 
 
-def draw_lyric_card(canvas, card, synced_elapsed, active_font, palette):
+def draw_card_decoration(card_surf, mood, accent, second, pulse):
+    """The small extras that give each mood's card its character."""
+    w, h = card_surf.get_size()
+    if mood == "romantic":
+        heart = heart_surface(20 + 5 * pulse, lerp_color(accent, WHITE, 0.15))
+        heart.set_alpha(255)  # the cached image may have been faded by a background heart
+        card_surf.blit(heart, heart.get_rect(center=(w // 2, 22)))
+    elif mood == "chaotic":
+        for y in range(4, h - 2, 5):  # scanlines
+            pygame.draw.line(card_surf, (0, 0, 0, 60), (2, y), (w - 3, y))
+        arm = 22  # bright corner brackets
+        for x, y, dx, dy, color in (
+            (1, 1, 1, 1, accent), (w - 3, 1, -1, 1, second),
+            (1, h - 3, 1, -1, second), (w - 3, h - 3, -1, -1, accent),
+        ):
+            pygame.draw.line(card_surf, (*color, 255), (x, y), (x + dx * arm, y), 3)
+            pygame.draw.line(card_surf, (*color, 255), (x, y), (x, y + dy * arm), 3)
+    elif mood == "hype":
+        pygame.draw.rect(card_surf, (*accent, 255), (0, 18, 7, h - 36), border_radius=3)
+    elif mood == "happy":
+        colors = (accent, second, (255, 214, 90), (120, 220, 190), (255, 140, 160))
+        for i, color in enumerate(colors):
+            hop = math.sin(pygame.time.get_ticks() / 260 + i * 0.9) * 3
+            pygame.draw.circle(card_surf, (*color, 235), (w // 2 + (i - 2) * 18, int(20 + hop)), 5)
+
+
+def draw_lyric_card(canvas, card, synced_elapsed, active_font, palette, style):
     """Render one LyricCard at whatever point in its slide/fade/typewriter
     animation it's currently at. Returns its on-screen Rect (for click-to-seek
     hit-testing), or None if it's fully faded out."""
     accent = palette["main"]
     second = palette["second"]
     glass_base = palette["dark"]
+    mood = style["mood"]
+    radius = style["radius"]
+    now = pygame.time.get_ticks() / 1000.0
+
+    # Throb of the glow (and the romantic heart), 0..1
+    pulse = 0.0
+    if style["pulse"]:
+        pulse = (math.sin(now * style["pulse"][0] * math.tau) + 1) / 2
+
+    # Chaotic cards twitch in short bursts: a new random state ~8x a second, and
+    # calm in between so the words stay readable
+    glitch = None
+    if style["text"] == "glitch":
+        rng = random.Random(int(now * 8) * 7919 + card.seed)
+        if rng.random() < 0.35:
+            glitch = rng
 
     if card.retiring_since is not None:
         # Continue smoothly from wherever it already was, finishing quickly
@@ -873,10 +1157,12 @@ def draw_lyric_card(canvas, card, synced_elapsed, active_font, palette):
         card_elapsed = max(0.0, synced_elapsed - card.timestamp)
         card_progress = min(1.0, card_elapsed / card.duration)
 
-    quoted_text = f"“{card.text}”"
-    lines = wrap_text(active_font, quoted_text, CARD_MAX_TEXT_WIDTH)
-    line_surfs = [active_font.render(line, True, WHITE) for line in lines]  # sizing only
-    line_units = [text_units(line) for line in lines]
+    # The line breaks and sizes only change with the font, so work them out once per card
+    if card.layout is None or card.layout[0] is not active_font:
+        lines = wrap_text(active_font, f"“{card.text}”", CARD_MAX_TEXT_WIDTH)
+        line_surfs = [active_font.render(line, True, WHITE) for line in lines]  # sizing only
+        card.layout = (active_font, lines, line_surfs, [text_units(line) for line in lines])
+    _, lines, line_surfs, line_units = card.layout
     total_chars = sum(len(units) for units in line_units)
 
     pad_x = 36
@@ -916,7 +1202,7 @@ def draw_lyric_card(canvas, card, synced_elapsed, active_font, palette):
     glow_color = lerp_color(accent, glass_base, age_t)
 
     # Text types in right alongside the popup's own entrance, not delayed behind it
-    reveal_count = int((card_elapsed * 1000) / TYPE_MS_PER_CHAR)
+    reveal_count = int((card_elapsed * 1000) / style["type_ms"])
     typing_done = reveal_count >= total_chars
 
     revealed_lines = []
@@ -934,11 +1220,12 @@ def draw_lyric_card(canvas, card, synced_elapsed, active_font, palette):
 
     card_surf = pygame.Surface((card_w, card_h), pygame.SRCALPHA)
     # One flat, smooth glass fill (no banding) + hairline edge
-    pygame.draw.rect(card_surf, (*card_color, CARD_GLASS_ALPHA), (0, 0, card_w, card_h), border_radius=CARD_CORNER_RADIUS)
+    pygame.draw.rect(card_surf, (*card_color, style["glass_alpha"]), (0, 0, card_w, card_h), border_radius=radius)
     pygame.draw.rect(
         card_surf, (*lerp_color(CARD_EDGE_COLOR, second, 0.55), CARD_EDGE_ALPHA + 30),
-        (0, 0, card_w, card_h), 1, border_radius=CARD_CORNER_RADIUS
+        (0, 0, card_w, card_h), 1, border_radius=radius
     )
+    draw_card_decoration(card_surf, mood, accent, second, pulse)
 
     # Slim progress track along the bottom: fills in the accent color over the
     # card's life, so it doubles as a "how long this line lasts" indicator
@@ -960,9 +1247,21 @@ def draw_lyric_card(canvas, card, synced_elapsed, active_font, palette):
         mid_y = y_cursor + full_surf.get_height() // 2
 
         if revealed_line:
-            revealed_rect = blit_shadow_text(
-                card_surf, active_font, revealed_line, (start_x, mid_y), text_color
-            )
+            text_pos = (start_x, mid_y)
+            if style["text"] == "glitch":
+                revealed_rect = blit_glitch_text(
+                    card_surf, active_font, revealed_line, text_pos, text_color, accent, second,
+                    split=glitch.randint(4, 8) if glitch else 2,
+                )
+            elif style["text"] == "glow":
+                revealed_rect = blit_glow_text(
+                    card_surf, active_font, revealed_line, text_pos, text_color, accent,
+                    glow_alpha=int(22 + 22 * pulse),
+                )
+            else:
+                revealed_rect = blit_shadow_text(
+                    card_surf, active_font, revealed_line, text_pos, text_color
+                )
             cursor_pos = (revealed_rect.right + 2, mid_y)
         elif cursor_pos is None:
             cursor_pos = (start_x, mid_y)
@@ -978,14 +1277,25 @@ def draw_lyric_card(canvas, card, synced_elapsed, active_font, palette):
         cursor_surf.fill((*second, blink_alpha))
         card_surf.blit(cursor_surf, cursor_rect)
 
-    glow_surf = build_card_glow_surface(card_w, card_h, glow_color, alpha_scale=card_alpha / 255)
+    if glitch:
+        shift_random_slices(card_surf, glitch)
+
+    glow_strength = 1.0 - style["pulse"][1] * (1.0 - pulse) if style["pulse"] else 1.0
+    glow_surf = build_card_glow_surface(
+        card_w, card_h, glow_color, alpha_scale=card_alpha / 255 * glow_strength, radius=radius
+    )
 
     # Subtle ambient float/bob/sway on top of the main slide — each card has its
     # own phase so multiple cards never move identically
-    motion_time = pygame.time.get_ticks() / 1000.0
-    float_x = math.sin(motion_time * card.float_speed + card.float_phase) * card.float_amount
-    bob_y = math.sin(motion_time * card.bob_speed + card.bob_phase) * card.bob_amount
-    rotation_offset = math.sin(motion_time * card.rotation_speed + card.rotation_phase) * card.rotation_sway
+    sway = style["sway"]
+    float_x = math.sin(now * card.float_speed + card.float_phase) * card.float_amount * sway
+    bob_y = math.sin(now * card.bob_speed + card.bob_phase) * card.bob_amount * sway
+    rotation_offset = math.sin(now * card.rotation_speed + card.rotation_phase) * card.rotation_sway * sway
+    if mood == "happy":
+        bob_y -= abs(math.sin(now * 3.2 + card.bob_phase)) * 12  # little hops
+    if glitch:
+        float_x += glitch.randint(-9, 9)
+        bob_y += glitch.randint(-5, 5)
 
     # Entrance settle: a tiny sideways/rotation overshoot that decays away over
     # the card's first ~12% of life, so it eases into the ambient motion above
@@ -995,7 +1305,7 @@ def draw_lyric_card(canvas, card, synced_elapsed, active_font, palette):
     float_x += settle_decay * 7 * card.entrance_sign
     rotation_offset += settle_decay * 1.6 * card.entrance_sign
 
-    display_rotation = card.rotation + rotation_offset
+    display_rotation = card.rotation * style["tilt"] + rotation_offset
     if abs(display_rotation) > 0.01:
         card_surf = pygame.transform.rotate(card_surf, display_rotation)
         glow_surf = pygame.transform.rotate(glow_surf, display_rotation)
@@ -1073,6 +1383,123 @@ class WeatherParticle:
             rotated = pygame.transform.rotate(particle_surf, self.angle)
             rect = rotated.get_rect(center=(self.x, self.y))
             surface.blit(rotated, rect)
+
+
+class MoodParticle:
+    """Background bits that go with a mood: hearts, shards, rain, embers or confetti."""
+
+    def __init__(self, kind, colors):
+        self.kind = kind
+        self.color = random.choice(colors)
+        self.x = random.uniform(0, WIDTH)
+        self.age = 0.0
+        self.life = None  # seconds, for the kinds that fade instead of leaving the screen
+        self.vx = 0.0
+        self.phase = random.uniform(0, math.tau)
+        self.alpha = random.randint(110, 200)
+
+        if kind == "bubbles":
+            self.size = random.uniform(10, 34)
+            self.y = HEIGHT + self.size
+            self.vy = -random.uniform(25, 70)
+        elif kind == "petals":
+            self.size = random.uniform(10, 18)
+            self.y = -self.size
+            self.vy = random.uniform(35, 75)
+            self.vx = random.uniform(-25, 5)
+            self.spin = random.uniform(-70, 70)
+        elif kind == "stars":
+            self.size = random.uniform(8, 20)
+            self.y = random.uniform(0, HEIGHT)
+            self.vy = -6
+            self.life = random.uniform(1.5, 3.5)
+        elif kind == "hearts":
+            self.size = random.uniform(12, 30)
+            self.y = HEIGHT + self.size
+            self.vy = -random.uniform(30, 60)
+        elif kind == "shards":
+            self.size = random.uniform(20, 130)
+            self.y = random.uniform(0, HEIGHT)
+            self.vx = random.choice((-1, 1)) * random.uniform(500, 1500)
+            self.vy = 0.0
+            self.life = random.uniform(0.15, 0.45)
+        elif kind == "rain":
+            self.size = random.uniform(14, 34)
+            self.x = random.uniform(0, WIDTH * 1.1)
+            self.y = -self.size
+            self.vy = self.size * 26  # longer drops look closer, so they fall faster
+            self.vx = -self.vy * 0.10
+            self.alpha = int(30 + self.size * 2.6)
+            self.color = lerp_color(self.color, (190, 208, 235), 0.6)
+        elif kind == "embers":
+            self.size = random.uniform(2, 5)
+            self.y = HEIGHT + 5
+            self.vy = -random.uniform(140, 380)
+            self.life = random.uniform(1.2, 2.8)
+        else:  # confetti
+            self.size = random.uniform(8, 14)
+            self.y = -self.size
+            self.vy = random.uniform(70, 140)
+            self.color = random.choice([*colors, (255, 214, 90), (120, 220, 190), (255, 140, 160)])
+            self.alpha = 220
+
+    def update(self, dt):
+        self.age += dt
+        self.x += self.vx * dt
+        self.y += self.vy * dt
+        if self.kind in ("hearts", "confetti", "embers", "bubbles", "petals"):
+            self.x += math.sin(self.phase + self.age * 1.8) * 28 * dt
+
+    def offscreen(self):
+        if self.life is not None and self.age >= self.life:
+            return True
+        return self.y < -40 or self.y > HEIGHT + 40
+
+    def draw(self, surface):
+        alpha = self.alpha
+        if self.life is not None:
+            alpha = int(alpha * max(0.0, 1.0 - self.age / self.life))
+        if self.kind == "stars":  # twinkle: fade in, then out
+            alpha = int(255 * math.sin(math.pi * min(1.0, self.age / self.life)))
+
+        if self.kind == "hearts":
+            image = heart_surface(self.size, self.color)
+            image.set_alpha(alpha)
+            surface.blit(image, image.get_rect(center=(self.x, self.y)))
+            return
+
+        if self.kind in ("bubbles", "petals", "stars"):
+            s = int(self.size)
+            image = pygame.Surface((s, s), pygame.SRCALPHA)
+            if self.kind == "bubbles":
+                pygame.draw.circle(image, (*self.color, alpha // 4), (s // 2, s // 2), s // 2)
+                pygame.draw.circle(image, (*self.color, alpha), (s // 2, s // 2), s // 2, 2)
+                pygame.draw.circle(image, (255, 255, 255, alpha), (s // 3, s // 3), max(1, s // 10))
+            elif self.kind == "petals":
+                pygame.draw.ellipse(image, (*self.color, alpha), (0, s // 4, s, s // 2))
+                image = pygame.transform.rotate(image, math.degrees(self.phase) + self.age * self.spin)
+            else:
+                m, n = s / 2, s / 9  # four-pointed sparkle
+                pygame.draw.polygon(image, (*self.color, alpha), [
+                    (m, 0), (m + n, m - n), (s, m), (m + n, m + n), (m, s), (m - n, m + n), (0, m), (m - n, m - n)])
+            surface.blit(image, image.get_rect(center=(self.x, self.y)))
+            return
+
+        if self.kind == "shards":
+            w, h = int(self.size), 3 if self.size > 60 else 6
+        elif self.kind == "confetti":
+            w, h = int(self.size), max(1, int(self.size * 0.6 * abs(math.cos(self.phase + self.age * 5))))
+        elif self.kind == "embers":
+            w = h = int(self.size)
+        else:  # rain: a slanted line
+            w, h = int(self.size * 0.10) + 2, int(self.size)
+            drop = pygame.Surface((w, h), pygame.SRCALPHA)
+            pygame.draw.line(drop, (*self.color, alpha), (w - 1, 0), (0, h - 1))
+            surface.blit(drop, (self.x, self.y))
+            return
+        bit = pygame.Surface((w, h), pygame.SRCALPHA)
+        bit.fill((*self.color, alpha))
+        surface.blit(bit, (self.x, self.y))
 
 
 def set_console_visible(visible):
@@ -1160,8 +1587,15 @@ class LayeredWindow:
         )
         self.old_bitmap = self.gdi32.SelectObject(self.hdc_mem, self.hbitmap)
 
-    def present(self, surface):
-        """Convert the surface to premultiplied-alpha BGRA and push it to the window."""
+    def make_canvas(self):
+        """A surface that draws straight into the window's own bitmap, so showing a
+        frame needs no copying at all."""
+        bits = (ctypes.c_ubyte * (self.width * self.height * 4)).from_address(self.ppv_bits.value)
+        self.canvas = pygame.image.frombuffer(bits, (self.width, self.height), "BGRA")
+        return self.canvas
+
+    def _to_bgra(self, surface):
+        """Slower conversion for surfaces with any other pixel layout."""
         # pixels3d/pixels_alpha are direct views into the surface's own buffer
         # (no copy), unlike array3d/array_alpha — meaningful at 60 FPS full-screen.
         rgb = np.transpose(pygame.surfarray.pixels3d(surface), (1, 0, 2))     # (H, W, 3)
@@ -1176,8 +1610,17 @@ class LayeredWindow:
         bgra[:, :, 2] = premult[:, :, 0]
         bgra[:, :, 3] = alpha
 
-        data = bgra.tobytes()
-        ctypes.memmove(self.ppv_bits, data, len(data))
+        return bgra.tobytes()
+
+    def present(self, surface):
+        """Convert the surface to premultiplied-alpha BGRA and push it to the window."""
+        if surface is getattr(self, "canvas", None):
+            # Already in the window's bitmap; only the premultiplying is left to do.
+            # (This changes `surface`, which is fine: it's redrawn from blank every frame.)
+            surface.premul_alpha_ip()
+        else:
+            data = self._to_bgra(surface)
+            ctypes.memmove(self.ppv_bits, data, len(data))
 
         size = SIZE(self.width, self.height)
         point_src = ctypes.wintypes.POINT(0, 0)
@@ -1256,13 +1699,40 @@ def run_popup(tracker):
     window.apply_topmost()
 
     layered_window = LayeredWindow(window.hwnd, WIDTH, HEIGHT) if window.enabled else None
-    canvas = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
+    if layered_window is not None:
+        canvas = layered_window.make_canvas()
+    else:
+        canvas = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
 
     pygame.key.set_repeat(300, 50)
 
-    clock = pygame.time.Clock()
+    last_frame = next_frame = time.perf_counter()
 
-    active_font = MultiScriptFont(28)
+    lyric_lines = []
+
+    def font_for(st):
+        font = MultiScriptFont(
+            st["size"], bold=st["bold"], name=st["font"], italic=st["italic"], chinese=st["chinese"]
+        )
+        font.fit_chinese("".join(text for _, text in lyric_lines))
+        return font
+
+    variants_used = {}   # (song id, mood) -> which version of the look it got
+    next_variant = {}    # mood -> version the next song with this mood gets
+
+    def style_for(track, mood_name, energy):
+        """Songs that share a mood take turns through its versions; a song keeps its own."""
+        key = (track["id"], mood_name)
+        if key not in variants_used:
+            variants_used[key] = next_variant.get(mood_name, 0)
+            next_variant[mood_name] = variants_used[key] + 1
+        return build_style(mood_name, variants_used[key], energy)
+
+    guessed_mood, song_energy = "calm", 0.5  # what mood.py makes of the current song
+    style = build_style("calm")
+    active_font = font_for(style)
+    cover_palette = dict(DEFAULT_PALETTE)
+    mood_label, mood_label_until = "", 0
     line_font = pygame.font.SysFont("segoeuisemibold,segoeui,arial", 22)
     hint_font = pygame.font.SysFont("segoeuisemibold,segoeui,arial", 15)
     note_font = pygame.font.SysFont("segoeuisymbol,segoeui,arial", 22)
@@ -1277,7 +1747,6 @@ def run_popup(tracker):
     # Follows whatever Spotify is playing: these get swapped every time the song changes
     loader = TrackLoader()
     current_track = None   # track whose lyrics are on screen
-    lyric_lines = []
     timestamps = []
     offset_sec = load_offset()
 
@@ -1287,7 +1756,7 @@ def run_popup(tracker):
     line_rects = []  # [(pygame.Rect, timestamp_sec), ...] for the previously drawn frame
     DRAG_THRESHOLD_SQ = 6 * 6
 
-    weather_mode_index = 0  # WEATHER_MODES[0] == "notes" by default
+    weather_mode_index = 0  # WEATHER_MODES[0] == "mood" by default
     weather_particles = []
 
     active_cards = []  # LyricCard instances currently animating (possibly several at once)
@@ -1304,7 +1773,17 @@ def run_popup(tracker):
 
     running = True
     while running:
-        dt = clock.tick(FPS) / 1000
+        # Wait for this frame's turn. Counting from a fixed schedule instead of from
+        # the last frame means a slightly late frame doesn't slow all the others down.
+        # (pygame's Clock only counts whole milliseconds, too coarse at 120 FPS.)
+        next_frame += 1 / FPS
+        wait = next_frame - time.perf_counter()
+        if wait > 0:
+            time.sleep(wait)
+        elif wait < -0.05:
+            next_frame = time.perf_counter()  # fell far behind: don't rush to catch up
+        now = time.perf_counter()
+        dt, last_frame = min(now - last_frame, 0.1), now
 
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
@@ -1329,6 +1808,19 @@ def run_popup(tracker):
                 if event.key == pygame.K_p:
                     weather_mode_index = (weather_mode_index + 1) % len(WEATHER_MODES)
                     weather_particles.clear()
+
+                if event.key == pygame.K_m and current_track is not None:
+                    # auto -> each mood in turn -> auto, remembered for this song
+                    choices = [None, *song_mood.MOODS]
+                    saved = song_mood.get_saved_mood(current_track["id"])
+                    picked = choices[(choices.index(saved) + 1) % len(choices)]
+                    song_mood.save_mood(current_track["id"], picked)
+                    style = style_for(current_track, picked or guessed_mood, song_energy)
+                    active_font = font_for(style)
+                    target_palette = apply_mood_to_palette(cover_palette, style)
+                    weather_particles.clear()
+                    mood_label = f"Mood: {picked}" if picked else f"Mood: auto ({guessed_mood})"
+                    mood_label_until = pygame.time.get_ticks() + 2000
 
                 if event.key == pygame.K_UP:
                     offset_sec += OFFSET_STEP
@@ -1378,7 +1870,7 @@ def run_popup(tracker):
 
         loaded = loader.take_result()
         if loaded is not None:
-            current_track, lyric_lines, art_bytes = loaded
+            current_track, lyric_lines, art_bytes, guessed_mood, song_energy = loaded
             timestamps = [t for t, _ in lyric_lines]
             art_surface = None
             if art_bytes:
@@ -1386,7 +1878,13 @@ def run_popup(tracker):
                     art_surface = pygame.image.load(io.BytesIO(art_bytes)).convert()
                 except Exception:
                     art_surface = None
-            target_palette = extract_palette(art_surface)
+            picked = song_mood.get_saved_mood(current_track["id"])
+            style = style_for(current_track, picked or guessed_mood, song_energy)
+            active_font = font_for(style)
+            mood_label = f"Mood: {style['mood']}  ·  M to change"
+            mood_label_until = pygame.time.get_ticks() + 3000
+            cover_palette = extract_palette(art_surface)
+            target_palette = apply_mood_to_palette(cover_palette, style)
             active_cards.clear()
             next_spawn_index = 0
             pygame.display.set_caption(f"Lyrics — {current_track['title']}")
@@ -1465,12 +1963,18 @@ def run_popup(tracker):
 
         current_weather = WEATHER_MODES[weather_mode_index]
 
-        if current_weather != "off":
-            spawn_chance = 0.25 if current_weather == "snow" else 0.15
-            if random.random() < spawn_chance:
+        particle_kind, spawn_chance = current_weather, 0.25 if current_weather == "snow" else 0.15
+        if current_weather == "mood":
+            particle_kind, spawn_chance = style["particles"], style["spawn"]
+
+        # spawn rates are written per 1/60 s, so scale them to the real frame time
+        if particle_kind != "off" and random.random() < spawn_chance * dt * 60:
+            if particle_kind in ("notes", "snow", "leaves"):
                 weather_particles.append(
-                    WeatherParticle(current_weather, note_font=note_font, note_colors=note_colors)
+                    WeatherParticle(particle_kind, note_font=note_font, note_colors=note_colors)
                 )
+            else:
+                weather_particles.append(MoodParticle(particle_kind, note_colors))
 
         for particle in weather_particles[:]:
             particle.update(dt)
@@ -1504,12 +2008,15 @@ def run_popup(tracker):
             canvas.blit(note_surf, rect)
         else:
             for card in active_cards:
-                card_rect = draw_lyric_card(canvas, card, synced_elapsed, active_font, palette)
+                card_rect = draw_lyric_card(canvas, card, synced_elapsed, active_font, palette, style)
                 if card_rect is not None:
                     next_line_rects.append((card_rect, card.timestamp))
 
             if active_cards and not is_playing:
                 draw_text_centered(hint_font, "Paused  ·  press Space to resume", DIM, HEIGHT - 20)
+
+        if pygame.time.get_ticks() < mood_label_until:
+            draw_text_centered(line_font, mood_label, WHITE, HEIGHT - 50)
 
         line_rects = next_line_rects
 
